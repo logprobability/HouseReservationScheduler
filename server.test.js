@@ -61,13 +61,49 @@ test('booking rules, admin auth and guest isolation', async () => {
     assert.match(decodeURIComponent((await post('/admin/notes', { room: 'B', check_in: future(70), check_out: future(80), note: '' }, cookie)).headers.get('location')), /err=/);
     await post('/admin/notes', { room: 'B', check_in: future(70), check_out: future(80), note: 'Being renovated' }, cookie);
     assert.match(await book(ann, 'B', 72, 73), /ok=/);
-    const guestHtml = await (await fetch(`${base}/g/${ann.token}?m=${future(75).slice(0, 7)}`)).text();
-    assert.ok(guestHtml.includes('Being renovated') && guestHtml.includes('class="taken noted'));
+    const cell = async (g, d, query = '') => {
+      const html = await (await fetch(`${base}/g/${g.token}${query}`)).text();
+      return html.match(new RegExp(`<td data-d="${future(d)}"[^>]*>`))[0];
+    };
+    assert.ok((await (await fetch(`${base}/g/${ann.token}`)).text()).includes('Being renovated'));
+    assert.match(await cell(ann, 75), /class="[^"]*noted/);
+    assert.doesNotMatch(await cell(ann, 75, '?rooms=A1'), /noted/);              // note is on a room not selected
+
+    // Year view blacks out a night only when a selected room is taken
+    assert.match(await cell(ann, 14), /class="[^"]*blocked/);                    // A1 taken that night
+    assert.doesNotMatch(await cell(ann, 14, '?rooms=A2&rooms=B'), /blocked/);
+    assert.match(await cell(ann, 14, '?rooms=A1&rooms=B'), /blocked/);
+    assert.match(await cell(ann, 22, '?rooms=B'), /blocked/);                    // whole-house booking blocks every room
+
+    // Focusing a month shows it with its neighbours and keeps the room filter
+    const month = future(40).slice(0, 7);
+    const focused = await (await fetch(`${base}/g/${ann.token}?rooms=B&focus=${month}`)).text();
+    assert.equal(focused.match(/<table class="month/g).length, 3);
+    assert.match(focused, new RegExp(`<table class="month current"><caption><a href="[^"]*focus=${month}`));
+    assert.match(focused, /rooms=B&amp;focus=/);
+    assert.equal((await (await fetch(`${base}/g/${ann.token}?focus=2027-13`)).text()).match(/<table class="month/g).length, 12);
     const note = db.prepare('SELECT id FROM room_notes').get();
     await post(`/admin/notes/${note.id}/delete`, {});                         // needs the admin cookie
     assert.ok(db.prepare('SELECT 1 FROM room_notes').get());
     await post(`/admin/notes/${note.id}/delete`, {}, cookie);
     assert.ok(!db.prepare('SELECT 1 FROM room_notes').get());
+
+    // Suggested dates: shown only to that guest, booked with a note, then the whole batch clears
+    const suggest = form => post('/admin/suggestions', form, cookie).then(r => decodeURIComponent(r.headers.get('location')));
+    assert.match(await suggest([['guest_id', ann.id], ['room', ''], ['check_in', future(-3)], ['check_out', future(-1)]]), /err=.*past/);
+    assert.match(await suggest([['guest_id', ann.id], ['room', ''], ['check_in', ''], ['check_out', '']]), /err=/);
+    assert.match(await suggest([['guest_id', ann.id], ['room', ''], ['check_in', future(100)], ['check_out', future(103)],
+      ['check_in', future(110)], ['check_out', future(112)], ['check_in', ''], ['check_out', '']]), /ok=/);
+    assert.equal(db.prepare('SELECT count(*) n FROM suggestions').get().n, 2);
+    assert.ok((await (await fetch(`${base}/g/${ann.token}`)).text()).includes(`value="${future(110)}"`));
+    assert.ok(!(await (await fetch(`${base}/g/${bob.token}`)).text()).includes(`value="${future(110)}"`));
+    const [, second] = db.prepare('SELECT id FROM suggestions ORDER BY check_in').all();
+    await post(`/g/${bob.token}/book`, { suggestion_id: second.id, room: 'A1', check_in: future(200), check_out: future(201) });
+    assert.equal(db.prepare('SELECT count(*) n FROM suggestions').get().n, 2);    // Bob can't clear Ann's
+    assert.match(decodeURIComponent((await post(`/g/${ann.token}/book`, { suggestion_id: second.id, room: 'B',
+      check_in: future(110), check_out: future(112), note: 'Bringing the dog' })).headers.get('location')), /ok=/);
+    assert.equal(db.prepare("SELECT note FROM reservations WHERE check_in = ?").get(future(110)).note, 'Bringing the dog');
+    assert.equal(db.prepare('SELECT count(*) n FROM suggestions').get().n, 0);
 
     // Guests cannot cancel each other's reservations
     const annRes = db.prepare('SELECT id FROM reservations WHERE guest_id = ?').get(ann.id);
@@ -87,7 +123,7 @@ test('booking rules, admin auth and guest isolation', async () => {
     assert.ok(adminHtml.includes('&lt;script&gt;') && !adminHtml.includes('<script>x'));
     assert.ok(!/confirm\([^)]*O/.test(adminHtml));                           // no names inside inline JS
     assert.equal((await fetch(`${base}/admin`, { headers: { cookie: 'admin=é' } })).status, 200);
-    assert.equal((await fetch(`${base}/g/${ann.token}?m=${future(10).slice(0, 7)}`)).status, 200);
+    assert.equal((await fetch(`${base}/g/${ann.token}?rooms=nope`)).status, 200);
   } finally {
     server.close();
   }

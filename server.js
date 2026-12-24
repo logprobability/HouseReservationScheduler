@@ -8,10 +8,15 @@ const ROOMS = { A1: 'Guest 1', A2: 'Guest 2', B: 'Den' };
 const ALL = 'ALL';
 
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
-const MONTH_RE = /^\d{4}-\d{2}$/;
 
 function isDate(s) {
   return DATE_RE.test(s) && new Date(s + 'T00:00:00Z').toISOString().slice(0, 10) === s;
+}
+
+function addDays(date, n) {
+  const d = new Date(date + 'T00:00:00Z');
+  d.setUTCDate(d.getUTCDate() + n);
+  return d.toISOString().slice(0, 10);
 }
 
 function today() {
@@ -54,6 +59,15 @@ function openDb(path) {
       check_in TEXT NOT NULL,
       check_out TEXT NOT NULL,
       note TEXT NOT NULL,
+      CHECK (check_in < check_out)
+    );
+    CREATE TABLE IF NOT EXISTS suggestions (  -- dates the hosts invite a guest to pick from
+      id INTEGER PRIMARY KEY,
+      guest_id INTEGER NOT NULL REFERENCES guests(id),
+      batch TEXT NOT NULL,         -- ranges suggested together are alternatives: booking one clears the batch
+      room TEXT CHECK (room IN ('A1', 'A2', 'B', 'ALL')),  -- NULL: the guest chooses
+      check_in TEXT NOT NULL,
+      check_out TEXT NOT NULL,
       CHECK (check_in < check_out)
     );
     CREATE TABLE IF NOT EXISTS family_stays (
@@ -116,16 +130,28 @@ function page(title, body) {
   .msg { padding: .7em 1em; border-radius: 6px; background: #e6f2ea; border: 1px solid #9c9; }
   .msg.err { background: #fbeaea; border-color: #d99; }
   .row { display: flex; flex-wrap: wrap; gap: 1em; align-items: end; }
-  .scroll { overflow-x: auto; }
-  table.cal { border-collapse: collapse; font-size: 13px; }
-  table.cal th, table.cal td { border: 1px solid #ddd; min-width: 22px; height: 26px; text-align: center; padding: 0 2px; }
-  table.cal th.room { text-align: left; white-space: nowrap; padding: 0 8px; background: #fff; position: sticky; left: 0; }
-  table.cal .wknd { background: #f0f0ea; }
-  table.cal td.taken { background: #e07a5f; color: #fff; }
-  table.cal td.family { background: #3d5a80; color: #fff; }
-  table.cal td.noted { background: repeating-linear-gradient(45deg, #f2cc8f, #f2cc8f 4px, #fbe7c6 4px, #fbe7c6 8px); font-weight: 700; }
-  table.cal td.taken.noted { background: #e07a5f; box-shadow: inset 0 -4px #f2cc8f; }
-  table.cal td.today { outline: 2px solid #222; outline-offset: -2px; }
+  fieldset { border: 1px solid #ddd; border-radius: 6px; margin: 1em 0; }
+  fieldset label { display: inline; font-weight: 400; margin-right: 1em; white-space: nowrap; }
+  .year { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 18px; margin-top: 1em; align-items: start; }
+  table.month { border-collapse: collapse; width: 100%; font-size: 14px; }
+  table.month caption { font-weight: 700; text-align: left; padding-bottom: 4px; }
+  table.month caption a { color: inherit; }
+  .year.focused { grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); }
+  .year.focused table.month td { height: 46px; font-size: 16px; }
+  table.month.current { outline: 2px solid #2c6e49; outline-offset: 6px; }
+  table.month.current caption { font-size: 1.15em; }
+  table.month th { font-size: 12px; font-weight: 600; color: #666; }
+  table.month td { border: 1px solid #e3e3dd; background: #fff; height: 30px; text-align: center; }
+  table.month td.empty { border: none; background: none; }
+  table.month td.past { background: #f3f3ee; color: #bbb; }
+  table.month td.noted { background: repeating-linear-gradient(45deg, #f2cc8f, #f2cc8f 4px, #fbe7c6 4px, #fbe7c6 8px); font-weight: 700; }
+  table.month td.blocked { background: #2b2b2b; color: #999; }
+  table.month td.family { text-decoration: underline 3px #3d5a80; text-underline-offset: 3px; }
+  table.month td.today { outline: 2px solid #2c6e49; outline-offset: -2px; }
+  .key span { display: inline-block; width: 1em; height: 1em; vertical-align: -2px; border: 1px solid #ccc; margin: 0 .3em 0 1em; }
+  .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
+  .suggestion { border: 1px solid #9c9; background: #f3faf5; border-radius: 6px; padding: .2em 1em 1em; margin: 1em 0; }
+  .suggestion form + form { border-top: 1px dashed #9c9; margin-top: 1em; padding-top: .5em; }
   ul.list { padding-left: 1.2em; } ul.list li { margin: .4em 0; }
   input.link { width: 100%; max-width: 32em; font-size: 14px; }
   .muted { color: #666; }
@@ -138,62 +164,103 @@ function message(q) {
   return '';
 }
 
-function monthParam(q) {
-  const m = q.get('m');
-  return m && MONTH_RE.test(m) ? m : today().slice(0, 7);
-}
-
 function shiftMonth(month, delta) {
   const [y, m] = month.split('-').map(Number);
   return new Date(Date.UTC(y, m - 1 + delta, 1)).toISOString().slice(0, 7);
 }
 
-// Guests' notes are shown only to the admins.
-function calendar(db, month, basePath, showNotes = false) {
-  const [y, m] = month.split('-').map(Number);
-  const days = new Date(Date.UTC(y, m, 0)).getUTCDate();
-  const first = `${month}-01`, after = `${shiftMonth(month, 1)}-01`;
-  const reservations = db.prepare(`
-    SELECT r.*, g.name FROM reservations r JOIN guests g ON g.id = r.guest_id
-    WHERE r.check_in < ? AND ? < r.check_out ORDER BY r.check_in`).all(after, first);
-  const family = db.prepare('SELECT * FROM family_stays WHERE check_in < ? AND ? < check_out').all(after, first);
-  const notes = db.prepare('SELECT * FROM room_notes WHERE check_in < ? AND ? < check_out').all(after, first);
-  const dates = Array.from({ length: days }, (_, i) => `${month}-${String(i + 1).padStart(2, '0')}`);
+// The room checkboxes above the year view; none ticked means all rooms.
+function selectedRooms(q) {
+  const rooms = q.getAll('rooms').filter(r => Object.hasOwn(ROOMS, r));
+  return rooms.length ? rooms : Object.keys(ROOMS);
+}
+
+// The month clicked on in the calendar, or null for the 12-month view.
+function focusedMonth(q) {
+  const m = q.get('focus');
+  return /^\d{4}-(0[1-9]|1[0-2])$/.test(m) ? m : null;
+}
+
+// Twelve months from this one, or a focused month with its neighbours.
+// A night is blacked out when any selected room is taken.
+function yearView(db, basePath, selected, focus) {
+  const shown = focus ? [-1, 0, 1].map(i => shiftMonth(focus, i))
+    : Array.from({ length: 12 }, (_, i) => shiftMonth(today().slice(0, 7), i));
+  const start = `${shown[0]}-01`, end = `${shiftMonth(shown.at(-1), 1)}-01`;
+  const href = params => h(`${basePath}?${new URLSearchParams([...selected.map(r => ['rooms', r]), ...params])}#calendar`);
+  const overlapping = sql => db.prepare(sql).all(end, start);
+  const nights = new Map(); // date -> { taken: Set of rooms, labels: [], notes: [], family }
+  const night = d => nights.get(d) ?? nights.set(d, { taken: new Set(), labels: [], notes: [], family: false }).get(d);
+  const each = (row, fn) => {
+    for (let d = row.check_in < start ? start : row.check_in; d < row.check_out && d < end; d = addDays(d, 1)) fn(night(d));
+  };
+  const roomsOf = room => room === ALL ? Object.keys(ROOMS) : [room];
+
+  for (const r of overlapping(`SELECT r.*, g.name FROM reservations r JOIN guests g ON g.id = r.guest_id WHERE r.check_in < ? AND ? < r.check_out`)) {
+    each(r, n => { roomsOf(r.room).forEach(id => n.taken.add(id)); n.labels.push(`${r.name}: ${roomLabel(r.room)}`); });
+  }
+  for (const r of overlapping('SELECT * FROM room_notes WHERE check_in < ? AND ? < check_out')) {
+    if (roomsOf(r.room).some(id => selected.includes(id))) each(r, n => n.notes.push(`${roomLabel(r.room)}: ${r.note}`));
+  }
+  for (const f of overlapping('SELECT * FROM family_stays WHERE check_in < ? AND ? < check_out')) {
+    each(f, n => { n.family = true; n.labels.push(f.note ? `Family home (${f.note})` : 'Family home'); });
+  }
+
   const now = today();
-  const covers = (s, d) => s.check_in <= d && d < s.check_out;
-  const dayClass = d => [new Date(d + 'T00:00:00Z').getUTCDay() % 6 === 0 ? 'wknd' : '', d === now ? 'today' : ''].join(' ');
+  const months = shown.map(month => {
+    const [y, m] = month.split('-').map(Number);
+    const blanks = new Date(Date.UTC(y, m - 1, 1)).getUTCDay();
+    const days = new Date(Date.UTC(y, m, 0)).getUTCDate();
+    const cells = Array(blanks).fill('<td class="empty"></td>');
+    for (let i = 1; i <= days; i++) {
+      const d = `${month}-${String(i).padStart(2, '0')}`;
+      const n = nights.get(d);
+      const blocked = n && selected.some(id => n.taken.has(id));
+      const cls = [d < now && 'past', d === now && 'today', blocked && 'blocked', n?.notes.length && 'noted', n?.family && 'family'].filter(Boolean).join(' ');
+      const title = n ? [...n.labels, ...n.notes].join('\n') : '';
+      cells.push(`<td data-d="${d}"${cls ? ` class="${cls}"` : ''}${title ? ` title="${h(title)}"` : ''}>${i}${blocked ? '<span class="sr"> taken</span>' : ''}</td>`);
+    }
+    while (cells.length % 7) cells.push('<td class="empty"></td>');
+    const weeks = [];
+    for (let i = 0; i < cells.length; i += 7) weeks.push(`<tr>${cells.slice(i, i + 7).join('')}</tr>`);
+    const label = new Date(Date.UTC(y, m - 1, 1)).toLocaleDateString('en-US', { month: 'long', year: 'numeric', timeZone: 'UTC' });
+    return `<table class="month${month === focus ? ' current' : ''}"><caption><a href="${href([['focus', month]])}">${label}</a></caption>
+<thead><tr>${['S', 'M', 'T', 'W', 'T', 'F', 'S'].map(d => `<th>${d}</th>`).join('')}</tr></thead><tbody>${weeks.join('')}</tbody></table>`;
+  });
 
-  const rows = Object.entries(ROOMS).map(([id, label]) => `<tr><th class="room" scope="row">${h(label)}</th>${dates.map(d => {
-    const inRoom = s => (s.room === id || s.room === ALL) && covers(s, d);
-    const r = reservations.find(inRoom), n = notes.find(inRoom);
-    const title = [r?.name, n?.note].filter(Boolean).join(' — ');
-    return `<td class="${r ? 'taken' : ''} ${n ? 'noted' : ''} ${dayClass(d)}"${title ? ` title="${h(title)}"` : ''}>${r ? h(r.name.slice(0, 2)) : n ? '!' : ''}</td>`;
-  }).join('')}</tr>`);
-  rows.push(`<tr><th class="room" scope="row">Family at home</th>${dates.map(d => {
-    const f = family.find(f => covers(f, d));
-    return f ? `<td class="family ${dayClass(d)}" title="${h(f.note || 'Family home')}">●</td>` : `<td class="${dayClass(d)}"></td>`;
-  }).join('')}</tr>`);
-
-  const label = new Date(Date.UTC(y, m - 1, 1)).toLocaleDateString('en-US', { month: 'long', year: 'numeric', timeZone: 'UTC' });
-  const sep = basePath.includes('?') ? '&' : '?';
-  return `<h2>${h(label)}</h2>
-<p><a href="${basePath}${sep}m=${shiftMonth(month, -1)}">← Previous month</a> &nbsp;·&nbsp; <a href="${basePath}${sep}m=${shiftMonth(month, 1)}">Next month →</a></p>
-<div class="scroll"><table class="cal"><thead><tr><th class="room">Night of</th>${dates.map(d => `<th class="${dayClass(d)}">${Number(d.slice(8))}</th>`).join('')}</tr></thead>
-<tbody>${rows.join('')}</tbody></table></div>
-${reservations.length ? `<ul class="list">${reservations.map(r => `<li><b>${h(r.name)}</b> — ${h(roomLabel(r.room))}, ${h(r.check_in)} to ${h(r.check_out)}${r.note && showNotes ? ` <span class="muted">(${h(r.note)})</span>` : ''}</li>`).join('')}</ul>` : '<p class="muted">No guest reservations this month.</p>'}
-${family.length ? `<p>Family at home: ${family.map(f => `${h(f.check_in)} to ${h(f.check_out)}${f.note ? ` (${h(f.note)})` : ''}`).join('; ')}</p>` : ''}`;
+  return `<h2 id="calendar">Calendar</h2>
+<form method="get" action="${basePath}#calendar"><fieldset><legend>Show nights when these rooms are all free</legend>
+  ${Object.entries(ROOMS).map(([id, label]) => `<label><input type="checkbox" name="rooms" value="${id}"${selected.includes(id) ? ' checked' : ''}> ${h(label)}</label>`).join('')}
+  ${focus ? `<input type="hidden" name="focus" value="${focus}">` : ''}
+  <button>Update</button></fieldset></form>
+<p class="muted key">Dates are nights. Tick every room to see when the whole house is free. Click a month to zoom in.<br>
+  <span style="background:#2b2b2b"></span>Taken <span style="background:#f2cc8f"></span>Room note
+  <span style="border:none;border-bottom:3px solid #3d5a80"></span>Family home</p>
+${focus ? `<p><a href="${href([['focus', shiftMonth(focus, -1)]])}">← Earlier</a> &nbsp;·&nbsp;
+  <a href="${href([])}">Show 12 months</a> &nbsp;·&nbsp; <a href="${href([['focus', shiftMonth(focus, 1)]])}">Later →</a></p>` : ''}
+<div class="year${focus ? ' focused' : ''}">${months.join('')}</div>`;
 }
 
 // `prefix` keeps element ids unique when a page has several of these forms.
-function dateFields(prefix, { from = 'Arrive', to = 'Leave', note = 'Note (optional)', noteRequired = false } = {}) {
-  return `<div><label for="${prefix}in">${from}</label><input type="date" id="${prefix}in" name="check_in" required></div>
-<div><label for="${prefix}out">${to}</label><input type="date" id="${prefix}out" name="check_out" required></div>
-<div><label for="${prefix}note">${note}</label><input id="${prefix}note" name="note" maxlength="200"${noteRequired ? ' required' : ''}></div>`;
+// `note: null` leaves out the note field.
+function dateFields(prefix, { from = 'Arrive', to = 'Leave', note = 'Note (optional)', noteRequired = false, required = true, values = {} } = {}) {
+  const req = required ? ' required' : '';
+  return `<div><label for="${prefix}in">${from}</label><input type="date" id="${prefix}in" name="check_in" value="${h(values.check_in)}"${req}></div>
+<div><label for="${prefix}out">${to}</label><input type="date" id="${prefix}out" name="check_out" value="${h(values.check_out)}"${req}></div>
+${note === null ? '' : `<div><label for="${prefix}note">${note}</label><input id="${prefix}note" name="note" maxlength="200"${noteRequired ? ' required' : ''}></div>`}`;
 }
 
-function roomSelect(prefix) {
+// `choose` adds a first, empty option with that label.
+function roomSelect(prefix, choose = '') {
   return `<div><label for="${prefix}room">Room</label><select id="${prefix}room" name="room">
+    ${choose ? `<option value="">${h(choose)}</option>` : ''}
     ${[...Object.keys(ROOMS), ALL].map(id => `<option value="${id}">${h(roomLabel(id))}</option>`).join('')}</select></div>`;
+}
+
+function groupBy(rows, key) {
+  const groups = new Map();
+  for (const r of rows) (groups.get(r[key]) ?? groups.set(r[key], []).get(r[key])).push(r);
+  return [...groups.values()];
 }
 
 function upcomingNotes(db) {
@@ -208,7 +275,17 @@ function guestPage(db, guest, q) {
   const mine = db.prepare('SELECT * FROM reservations WHERE guest_id = ? AND check_out > ? ORDER BY check_in').all(guest.id, today());
   const base = `/g/${guest.token}`;
   const notes = upcomingNotes(db);
+  const suggested = groupBy(db.prepare('SELECT * FROM suggestions WHERE guest_id = ? AND check_in >= ? ORDER BY check_in').all(guest.id, today()), 'batch');
+  const coming = db.prepare(`SELECT r.*, g.name FROM reservations r JOIN guests g ON g.id = r.guest_id
+    WHERE r.check_out > ? ORDER BY r.check_in`).all(today());
   return page('Reserve a room', `<h1>Hi ${h(guest.name)}!</h1>${message(q)}
+${suggested.map(batch => `<section class="suggestion"><h2>Dates we'd love to have you</h2>
+  ${batch.length > 1 ? '<p>Pick whichever works best.</p>' : ''}
+  ${batch.map(sg => `<form method="post" action="${base}/book" class="row">
+    <input type="hidden" name="suggestion_id" value="${sg.id}">
+    ${sg.room ? `<input type="hidden" name="room" value="${sg.room}"><div><b>${h(roomLabel(sg.room))}</b></div>` : roomSelect(`s${sg.id}-`)}
+    ${dateFields(`s${sg.id}-`, { values: sg })}
+    <div><button class="primary">Reserve these dates</button></div></form>`).join('')}</section>`).join('')}
 <h2>Make a reservation</h2>
 ${notes.length ? `<p><b>Please note:</b></p><ul class="list">${notes.map(n => `<li>${noteLine(n)}</li>`).join('')}</ul>` : ''}
 <form method="post" action="${base}/book" class="row">
@@ -219,7 +296,9 @@ ${notes.length ? `<p><b>Please note:</b></p><ul class="list">${notes.map(n => `<
 <h2>Your upcoming reservations</h2>
 ${mine.length ? `<ul class="list">${mine.map(r => `<li>${h(roomLabel(r.room))}, ${h(r.check_in)} to ${h(r.check_out)}
   <form class="inline" method="post" action="${base}/cancel/${r.id}" onsubmit="return confirm('Cancel this reservation?')"><button class="danger">Cancel</button></form></li>`).join('')}</ul>` : '<p class="muted">None yet.</p>'}
-${calendar(db, monthParam(q), base)}
+${yearView(db, base, selectedRooms(q), focusedMonth(q))}
+<h2>Who's coming</h2>
+${coming.length ? `<ul class="list">${coming.map(r => `<li><b>${h(r.name)}</b>: ${h(roomLabel(r.room))}, ${h(r.check_in)} to ${h(r.check_out)}</li>`).join('')}</ul>` : '<p class="muted">No one booked yet.</p>'}
 <p class="muted">Keep this page's link private — it is your key to make and cancel reservations.</p>`);
 }
 
@@ -229,6 +308,9 @@ function adminPage(db, q, origin) {
     WHERE r.check_out > ? ORDER BY r.check_in`).all(today());
   const family = db.prepare('SELECT * FROM family_stays WHERE check_out > ? ORDER BY check_in').all(today());
   const notes = upcomingNotes(db);
+  const suggested = groupBy(db.prepare(`SELECT s.*, g.name, g.token FROM suggestions s JOIN guests g ON g.id = s.guest_id
+    WHERE s.check_out > ? ORDER BY g.name, s.batch, s.check_in`).all(today()), 'batch');
+  const linkBox = g => `<input class="link" readonly value="${h(origin)}/g/${h(g.token)}" onclick="this.select()" aria-label="Link for ${h(g.name)}">`;
   const post = (action, label, cls = '', confirmText = '') =>
     `<form class="inline" method="post" action="${action}"${confirmText ? ` onsubmit="return confirm('${h(confirmText)}')"` : ''}><button class="${cls}">${label}</button></form>`;
 
@@ -247,6 +329,19 @@ ${family.length ? `<ul class="list">${family.map(f => `<li>${h(f.check_in)} to $
 ${notes.length ? `<ul class="list">${notes.map(n => `<li>${noteLine(n)}
   ${post(`/admin/notes/${n.id}/delete`, 'Remove', 'danger', 'Remove this note?')}</li>`).join('')}</ul>` : '<p class="muted">No upcoming notes.</p>'}
 
+<h2>Suggest dates to a guest</h2>
+<p class="muted">Offer one to three date ranges; the guest picks one. They see them at the top of their usual link, so send them that link (shown below). Add a new person under Guests first.</p>
+${guests.some(g => g.token) ? `<form method="post" action="/admin/suggestions">
+  <div class="row"><div><label for="s-guest">Guest</label><select id="s-guest" name="guest_id">
+    ${guests.filter(g => g.token).map(g => `<option value="${g.id}">${h(g.name)}</option>`).join('')}</select></div>
+  ${roomSelect('s-', 'Let them choose')}</div>
+  ${[1, 2, 3].map(i => `<div class="row">${dateFields(`s${i}-`, { from: i === 1 ? 'From' : `Or from`, to: 'To', note: null, required: i === 1 })}</div>`).join('')}
+  <p><button class="primary">Suggest</button></p></form>` : '<p class="muted">Add a guest first.</p>'}
+${suggested.length ? `<ul class="list">${suggested.map(batch => `<li><b>${h(batch[0].name)}</b>: ${h(batch[0].room ? roomLabel(batch[0].room) : 'any room')},
+  ${batch.map(sg => `${h(sg.check_in)} to ${h(sg.check_out)}`).join(' or ')}
+  ${post(`/admin/suggestions/${h(batch[0].batch)}/delete`, 'Withdraw', 'danger', 'Withdraw these suggested dates?')}
+  ${batch[0].token ? `<br>${linkBox(batch[0])}` : '<br><span class="muted">Their link is turned off.</span>'}</li>`).join('')}</ul>` : '<p class="muted">No open suggestions.</p>'}
+
 <h2>Guests</h2>
 <p class="muted">Add a friend, then copy their personal link and send it to them by text or email. Anyone with the link can book as that guest.</p>
 <form method="post" action="/admin/guests" class="row">
@@ -254,7 +349,7 @@ ${notes.length ? `<ul class="list">${notes.map(n => `<li>${noteLine(n)}
   <div><button class="primary">Add guest</button></div>
 </form>
 <ul class="list">${guests.map(g => `<li><b>${h(g.name)}</b><br>
-  ${g.token ? `<input class="link" readonly value="${h(origin)}/g/${h(g.token)}" onclick="this.select()" aria-label="Link for ${h(g.name)}">
+  ${g.token ? `${linkBox(g)}
   ${post(`/admin/guests/${g.id}/revoke`, 'Turn off link', 'danger', 'Turn off this link? Their existing reservations stay.')}`
     : `<span class="muted">Link turned off.</span> ${post(`/admin/guests/${g.id}/new-link`, 'Give new link')}`}</li>`).join('')}</ul>
 
@@ -262,7 +357,7 @@ ${notes.length ? `<ul class="list">${notes.map(n => `<li>${noteLine(n)}
 ${upcoming.length ? `<ul class="list">${upcoming.map(r => `<li><b>${h(r.name)}</b> — ${h(roomLabel(r.room))}, ${h(r.check_in)} to ${h(r.check_out)}${r.note ? ` <span class="muted">(${h(r.note)})</span>` : ''}
   ${post(`/admin/reservations/${r.id}/delete`, 'Delete', 'danger', 'Delete this reservation?')}</li>`).join('')}</ul>` : '<p class="muted">None.</p>'}
 
-${calendar(db, monthParam(q), '/admin', true)}`);
+${yearView(db, '/admin', selectedRooms(q), focusedMonth(q))}`);
 }
 
 function loginPage(q) {
@@ -336,7 +431,10 @@ function createApp({ dbPath, adminPassword, loginDelayMs = 1000 }) {
             || validStay(checkIn, checkOut)
             || (checkIn < today() ? 'Arrival date is in the past.' : null)
             || book(db, guest.id, room, checkIn, checkOut, (f.get('note') || '').slice(0, 200));
-          return redirect(err ? withMsg(base, 'err', err) : withMsg(base, 'ok', `Reserved ${roomLabel(room)}, ${checkIn} to ${checkOut}.`));
+          if (err) return redirect(withMsg(base, 'err', err));
+          db.prepare(`DELETE FROM suggestions WHERE guest_id = ?
+            AND batch = (SELECT batch FROM suggestions WHERE id = ? AND guest_id = ?)`).run(guest.id, Number(f.get('suggestion_id')), guest.id);
+          return redirect(withMsg(base, 'ok', `Reserved ${roomLabel(room)}, ${checkIn} to ${checkOut}.`));
         }
         if (req.method === 'POST' && (m = sub.match(/^\/cancel\/(\d+)$/))) {
           const { changes } = db.prepare('DELETE FROM reservations WHERE id = ? AND guest_id = ?').run(Number(m[1]), guest.id);
@@ -393,6 +491,27 @@ function createApp({ dbPath, adminPassword, loginDelayMs = 1000 }) {
           if (err) return redirect(withMsg('/admin', 'err', err));
           db.prepare('INSERT INTO room_notes (room, check_in, check_out, note) VALUES (?, ?, ?, ?)').run(room, checkIn, checkOut, note);
           return redirect(withMsg('/admin', 'ok', 'Note added.'));
+        }
+        if (path === '/admin/suggestions') {
+          const guest = db.prepare('SELECT * FROM guests WHERE id = ? AND token IS NOT NULL').get(Number(f.get('guest_id')));
+          const room = f.get('room') || null;
+          const ins = f.getAll('check_in'), outs = f.getAll('check_out');
+          const ranges = ins.map((checkIn, i) => [checkIn, outs[i] || '']).filter(([a, b]) => a || b);
+          const err = (guest ? null : 'Please choose a guest.')
+            || (room === null || isRoom(room) ? null : 'Please choose a room.')
+            || (ranges.length ? null : 'Please choose some dates.')
+            || ranges.map(([a, b]) => validStay(a, b) || (a < today() ? 'Those dates are in the past.' : null)).find(Boolean);
+          if (err) return redirect(withMsg('/admin', 'err', err));
+          const batch = crypto.randomBytes(8).toString('hex');
+          const insert = db.prepare('INSERT INTO suggestions (guest_id, batch, room, check_in, check_out) VALUES (?, ?, ?, ?, ?)');
+          db.exec('BEGIN');
+          for (const [a, b] of ranges) insert.run(guest.id, batch, room, a, b);
+          db.exec('COMMIT');
+          return redirect(withMsg('/admin', 'ok', `Dates suggested to ${guest.name}. Send them their link from the list below.`));
+        }
+        if ((m = path.match(/^\/admin\/suggestions\/([0-9a-f]{16})\/delete$/))) {
+          db.prepare('DELETE FROM suggestions WHERE batch = ?').run(m[1]);
+          return redirect(withMsg('/admin', 'ok', 'Suggestion withdrawn.'));
         }
         if ((m = path.match(/^\/admin\/notes\/(\d+)\/delete$/))) {
           db.prepare('DELETE FROM room_notes WHERE id = ?').run(Number(m[1]));

@@ -47,6 +47,11 @@ Then open http://localhost:3000/admin. Optional: `PORT=8080`, `DB_PATH=/path/to/
 
 - **Add a guest**: type their name, then copy their personal link and text it to them. That link is their
   key — no account or password needed. If a link leaks, click "Turn off link" and give them a new one.
+- **Suggest dates**: pick a guest (new or existing), optionally a room, and up to three date ranges. They
+  appear at the top of that guest's usual link; the guest picks one, can add a note, and the rest clear.
+- **Calendar**: the next 12 months on one page. Tick the rooms you care about; nights when any of them is
+  taken are blacked out, so the white nights are when they're all free. Click a month name to zoom in
+  on it with the months either side.
 - **When we're home**: add the dates you'll be at the house. Guests see this on the calendar; it does not
   block bookings.
 - **Room notes**: put a note on one room (or the whole house) for a range of dates, e.g. "Being renovated".
