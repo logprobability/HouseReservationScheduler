@@ -1,0 +1,4 @@
+.git
+house.db*
+node_modules
+*.test.js

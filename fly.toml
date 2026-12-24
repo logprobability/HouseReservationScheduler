@@ -1,0 +1,23 @@
+# Fly.io config. `fly launch` fills in the app name; see README for the full steps.
+primary_region = "ewr"
+
+[build]
+
+[env]
+  DB_PATH = "/data/house.db"
+  TZ = "America/New_York"   # the house's time zone: decides when "today" starts
+
+[mounts]
+  source = "house_data"
+  destination = "/data"
+
+[http_service]
+  internal_port = 3000
+  force_https = true
+  auto_stop_machines = "stop"   # sleeps when unused; wakes in a second or two on the next visit
+  auto_start_machines = true
+  min_machines_running = 0
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "256mb"
