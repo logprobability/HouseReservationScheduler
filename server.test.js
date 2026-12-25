@@ -4,8 +4,8 @@ const { createApp } = require('./server');
 
 const PASSWORD = 'test-password';
 
-async function start() {
-  const { server, db } = createApp({ dbPath: ':memory:', adminPassword: PASSWORD, loginDelayMs: 200 });
+async function start(sendMail) {
+  const { server, db } = createApp({ dbPath: ':memory:', adminPassword: PASSWORD, loginDelayMs: 200, sendMail });
   await new Promise(r => server.listen(0, r));
   const base = `http://localhost:${server.address().port}`;
   const post = (path, form, cookie = '') => fetch(base + path, {
@@ -130,6 +130,63 @@ test('booking rules, admin auth and guest isolation', async () => {
     assert.ok(!/confirm\([^)]*O/.test(adminHtml));                           // no names inside inline JS
     assert.equal((await fetch(`${base}/admin`, { headers: { cookie: 'admin=é' } })).status, 200);
     assert.equal((await fetch(`${base}/g/${ann.token}?rooms=nope`)).status, 200);
+  } finally {
+    server.close();
+  }
+});
+
+test('email notifications for bookings and cancellations', async () => {
+  const sent = [];
+  let failNext = false;
+  const { server, db, base, post } = await start(async message => {
+    if (failNext) { failNext = false; throw new Error('smtp down'); }
+    sent.push(message);
+  });
+  const settle = () => new Promise(r => setTimeout(r, 20));
+  try {
+    const cookie = (await post('/admin/login', { password: PASSWORD })).headers.get('set-cookie').split(';')[0];
+    const loc = r => decodeURIComponent(r.headers.get('location'));
+    await post('/admin/guests', { name: 'Ann' }, cookie);
+    const ann = db.prepare('SELECT * FROM guests').get();
+    const book = (a, b, note = '') => post(`/g/${ann.token}/book`, { room: 'B', check_in: future(a), check_out: future(b), note });
+
+    await book(1, 2);                                                          // no addresses yet: nothing sent
+    await settle();
+    assert.equal(sent.length, 0);
+
+    assert.match(loc(await post('/admin/email', { emails: 'mom@example.com, not-an-email' }, cookie)), /err=.*not-an-email/);
+    assert.match(loc(await post('/admin/email', { emails: 'Mom@example.com; dad@example.com mom@example.com' }, cookie)), /ok=/);
+    assert.ok((await (await fetch(`${base}/admin`, { headers: { cookie } })).text()).includes('value="mom@example.com, dad@example.com"'));
+    await post('/admin/email', { emails: 'eve@example.com' });                // needs the admin cookie
+    assert.ok((await (await fetch(`${base}/admin`, { headers: { cookie } })).text()).includes('mom@example.com'));
+
+    assert.match(loc(await book(10, 13, 'Bringing the dog')), /ok=/);
+    await settle();
+    assert.equal(sent.length, 1);
+    assert.equal(sent[0].to, 'mom@example.com, dad@example.com');
+    assert.match(sent[0].subject, /^New booking: Ann, Den, .* \(3 nights\)$/);
+    assert.match(sent[0].text, /Their note: Bringing the dog/);
+    assert.match(sent[0].text, new RegExp(`Admin page: ${base}/admin$`));
+
+    const res = db.prepare('SELECT id FROM reservations WHERE check_in = ?').get(future(10));
+    await new Promise(r => require('node:http').request(`${base}/g/${ann.token}/cancel/${res.id}`,
+      { method: 'POST', headers: { host: 'evil.example' } }, r).end());
+    await settle();
+    assert.match(sent[1].subject, /^Cancelled: Ann, Den/);
+    assert.ok(!sent[1].text.includes('evil.example'));                       // guest requests can't change email links
+
+    failNext = true;                                                           // a failed email doesn't block booking
+    assert.match(loc(await book(20, 21)), /ok=/);
+    await settle();
+    assert.equal(sent.length, 2);
+
+    assert.match(loc(await post('/admin/email/test', {}, cookie)), /ok=Test email sent/);
+    failNext = true;
+    assert.match(loc(await post('/admin/email/test', {}, cookie)), /err=Couldn't send: smtp down/);
+    assert.match(loc(await post('/admin/email', { emails: '' }, cookie)), /turned off/);
+    await book(30, 31);
+    await settle();
+    assert.equal(sent.length, 3);                                              // only the test email was added
   } finally {
     server.close();
   }

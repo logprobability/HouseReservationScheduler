@@ -1,7 +1,8 @@
-// House reservation scheduler: one file, no dependencies, data in a single SQLite file.
+// House reservation scheduler: one file, data in a single SQLite file. Its one dependency sends email.
 const http = require('node:http');
 const crypto = require('node:crypto');
 const { DatabaseSync } = require('node:sqlite');
+const nodemailer = require('nodemailer');
 
 // Edit these names to match the house. The keys (A1, A2, B) are stored in the database, so don't change those.
 const ROOMS = { A1: 'Guest 1', A2: 'Guest 2', B: 'Den' };
@@ -70,6 +71,10 @@ function openDb(path) {
       check_out TEXT NOT NULL,
       CHECK (check_in < check_out)
     );
+    CREATE TABLE IF NOT EXISTS settings (
+      key TEXT PRIMARY KEY,
+      value TEXT NOT NULL
+    );
     CREATE TABLE IF NOT EXISTS family_stays (
       id INTEGER PRIMARY KEY,
       check_in TEXT NOT NULL,
@@ -122,6 +127,53 @@ function validStay(checkIn, checkOut) {
   if (!isDate(checkIn) || !isDate(checkOut)) return 'Please choose both dates.';
   if (checkIn >= checkOut) return 'Check-out must be after check-in.';
   return null;
+}
+
+// ---------- Email ----------
+
+// Sends through a Gmail account with an app password; null when the server isn't set up for email.
+function gmailSender({ GMAIL_USER: user, GMAIL_APP_PASSWORD: pass }) {
+  if (!user || !pass) return null;
+  const transport = nodemailer.createTransport({ service: 'gmail', auth: { user, pass } });
+  return message => transport.sendMail({ from: `House reservations <${user}>`, ...message });
+}
+
+const EMAIL_RE = /^[^\s@<>,;"]+@[^\s@<>,;"]+\.[^\s@<>,;"]+$/;
+
+// The addresses typed on the admin page: returns { emails } or { error }.
+function parseEmails(text) {
+  const emails = [...new Set((text || '').split(/[\s,;]+/).filter(Boolean).map(e => e.toLowerCase()))];
+  const bad = emails.filter(e => !EMAIL_RE.test(e));
+  if (bad.length) return { error: `Not an email address: ${bad.join(', ')}` };
+  if (emails.length > 10) return { error: 'Please enter at most 10 addresses.' };
+  return { emails };
+}
+
+function setSetting(db, key, value) {
+  db.prepare('INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value').run(key, value);
+}
+
+function getSetting(db, key) {
+  return db.prepare('SELECT value FROM settings WHERE key = ?').get(key)?.value;
+}
+
+// Links in emails use the address the admins themselves reach the site by, never a guest request's Host header.
+function adminLink(db) {
+  const url = getSetting(db, 'admin_url');
+  return url ? `\n\nAdmin page: ${url}` : '';
+}
+
+function notifyEmails(db) {
+  return parseEmails(getSetting(db, 'notify_emails')).emails ?? [];
+}
+
+function prettyDate(date) {
+  return new Date(date + 'T00:00:00Z').toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric', timeZone: 'UTC' });
+}
+
+function stayText(r) {
+  const nights = Math.round((new Date(r.check_out) - new Date(r.check_in)) / 864e5);
+  return `${roomLabel(r.room)}, ${prettyDate(r.check_in)} to ${prettyDate(r.check_out)} (${nights} night${nights > 1 ? 's' : ''})`;
 }
 
 // ---------- HTML ----------
@@ -314,7 +366,8 @@ ${coming.length ? `<ul class="list">${coming.map(r => `<li><b>${h(r.name)}</b>: 
 <p class="muted">Keep this page's link private — it is your key to make and cancel reservations.</p>`);
 }
 
-function adminPage(db, q, origin) {
+function adminPage(db, q, origin, emailReady) {
+  const emails = notifyEmails(db);
   const guests = db.prepare('SELECT * FROM guests ORDER BY token IS NULL, name').all();
   const upcoming = db.prepare(`SELECT r.*, g.name FROM reservations r JOIN guests g ON g.id = r.guest_id
     WHERE r.check_out > ? ORDER BY r.check_in`).all(today());
@@ -328,6 +381,14 @@ function adminPage(db, q, origin) {
 
   return page('House admin', `<h1>House admin</h1>${message(q)}
 <p>${post('/admin/logout', 'Log out')}</p>
+
+<h2>Email notifications</h2>
+${emailReady ? '' : '<p class="msg err">Email isn\'t set up on the server yet, so nothing will be sent. See "Email" in the README.</p>'}
+<p class="muted">These addresses get an email whenever a guest books or cancels. Separate several with commas.</p>
+<form method="post" action="/admin/email" class="row">
+  <div><label for="emails">Send to</label><input id="emails" name="emails" size="45" maxlength="1000" value="${h(emails.join(', '))}" placeholder="mom@example.com, dad@example.com"></div>
+  <div><button class="primary">Save</button></div></form>
+${emailReady && emails.length ? `<p>${post('/admin/email/test', 'Send a test email')}</p>` : ''}
 
 <h2>When we're home</h2>
 <form method="post" action="/admin/family" class="row">${dateFields('f-')}<div><button class="primary">Add</button></div></form>
@@ -393,8 +454,15 @@ function readForm(req) {
   });
 }
 
-function createApp({ dbPath, adminPassword, loginDelayMs = 1000 }) {
+function createApp({ dbPath, adminPassword, loginDelayMs = 1000, sendMail = null }) {
   const db = openDb(dbPath);
+  // Booking and cancelling never wait for, or fail because of, email.
+  const notify = (subject, text) => {
+    const to = notifyEmails(db);
+    if (!sendMail || !to.length) return;
+    Promise.resolve().then(() => sendMail({ to: to.join(', '), subject, text }))
+      .catch(e => console.error('Email failed:', e.message));
+  };
   const sha = s => crypto.createHash('sha256').update(s).digest();
   const passwordHash = sha(adminPassword);
   const sessionValue = crypto.createHmac('sha256', adminPassword).update('admin-session').digest('hex');
@@ -425,6 +493,7 @@ function createApp({ dbPath, adminPassword, loginDelayMs = 1000 }) {
       const q = url.searchParams;
       const path = url.pathname.replace(/\/+$/, '') || '/';
       const proto = req.headers['x-forwarded-proto'] === 'https' ? 'https' : 'http';
+      const origin = `${proto}://${req.headers.host}`;
       let m;
 
       if (req.method === 'GET' && path === '/') return redirect('/admin');
@@ -439,18 +508,25 @@ function createApp({ dbPath, adminPassword, loginDelayMs = 1000 }) {
         if (req.method === 'POST' && sub === '/book') {
           const f = await readForm(req);
           const room = f.get('room'), checkIn = f.get('check_in'), checkOut = f.get('check_out');
+          const note = (f.get('note') || '').slice(0, 200);
           const err = (isRoom(room) ? null : 'Please choose a room.')
             || validStay(checkIn, checkOut)
             || (checkIn < today() ? 'Arrival date is in the past.' : null)
-            || book(db, guest.id, room, checkIn, checkOut, (f.get('note') || '').slice(0, 200));
+            || book(db, guest.id, room, checkIn, checkOut, note);
           if (err) return redirect(withMsg(base, 'err', err));
+          const stay = stayText({ room, check_in: checkIn, check_out: checkOut });
+          notify(`New booking: ${guest.name}, ${stay}`,
+            `${guest.name} booked ${stay}.${note ? `\n\nTheir note: ${note}` : ''}${adminLink(db)}`);
           db.prepare(`DELETE FROM suggestions WHERE guest_id = ?
             AND batch = (SELECT batch FROM suggestions WHERE id = ? AND guest_id = ?)`).run(guest.id, Number(f.get('suggestion_id')), guest.id);
           return redirect(withMsg(base, 'ok', `Reserved ${roomLabel(room)}, ${checkIn} to ${checkOut}.`));
         }
         if (req.method === 'POST' && (m = sub.match(/^\/cancel\/(\d+)$/))) {
-          const { changes } = db.prepare('DELETE FROM reservations WHERE id = ? AND guest_id = ?').run(Number(m[1]), guest.id);
-          return redirect(changes ? withMsg(base, 'ok', 'Reservation cancelled.') : base);
+          const cancelled = db.prepare('DELETE FROM reservations WHERE id = ? AND guest_id = ? RETURNING *').get(Number(m[1]), guest.id);
+          if (!cancelled) return redirect(base);
+          const stay = stayText(cancelled);
+          notify(`Cancelled: ${guest.name}, ${stay}`, `${guest.name} cancelled ${stay}.${adminLink(db)}`);
+          return redirect(withMsg(base, 'ok', 'Reservation cancelled.'));
         }
         return notFound();
       }
@@ -469,7 +545,10 @@ function createApp({ dbPath, adminPassword, loginDelayMs = 1000 }) {
       }
       if (path === '/admin' || path.startsWith('/admin/')) {
         if (!isAdmin(req)) return req.method === 'GET' && path === '/admin' ? send(200, loginPage(q)) : redirect('/admin');
-        if (req.method === 'GET' && path === '/admin') return send(200, adminPage(db, q, `${proto}://${req.headers.host}`));
+        if (req.method === 'GET' && path === '/admin') {
+          if (getSetting(db, 'admin_url') !== `${origin}/admin`) setSetting(db, 'admin_url', `${origin}/admin`);
+          return send(200, adminPage(db, q, origin, Boolean(sendMail)));
+        }
         if (req.method !== 'POST') return notFound();
         const f = await readForm(req);
 
@@ -487,6 +566,23 @@ function createApp({ dbPath, adminPassword, loginDelayMs = 1000 }) {
         if ((m = path.match(/^\/admin\/guests\/(\d+)\/new-link$/))) {
           db.prepare('UPDATE guests SET token = ? WHERE id = ?').run(crypto.randomBytes(24).toString('hex'), Number(m[1]));
           return redirect(withMsg('/admin', 'ok', 'New link created.'));
+        }
+        if (path === '/admin/email') {
+          const { emails, error } = parseEmails(f.get('emails'));
+          if (error) return redirect(withMsg('/admin', 'err', error));
+          setSetting(db, 'notify_emails', emails.join(', '));
+          return redirect(withMsg('/admin', 'ok', emails.length ? `Notifications will go to ${emails.join(', ')}.` : 'Email notifications turned off.'));
+        }
+        if (path === '/admin/email/test') {
+          const to = notifyEmails(db);
+          if (!sendMail || !to.length) return redirect(withMsg('/admin', 'err', 'Add an address first (and set up email on the server).'));
+          try {
+            await sendMail({ to: to.join(', '), subject: 'Test from the house reservation app',
+              text: `Email notifications are working. You'll hear about new bookings and cancellations.${adminLink(db)}` });
+          } catch (e) {
+            return redirect(withMsg('/admin', 'err', `Couldn't send: ${e.message}`));
+          }
+          return redirect(withMsg('/admin', 'ok', `Test email sent to ${to.join(', ')}.`));
         }
         if (path === '/admin/family') {
           const checkIn = f.get('check_in'), checkOut = f.get('check_out');
@@ -548,13 +644,16 @@ function createApp({ dbPath, adminPassword, loginDelayMs = 1000 }) {
 }
 
 if (require.main === module) {
+  process.env.TZ ||= 'America/Denver'; // the house's time zone; "today" follows its clock
   const adminPassword = process.env.ADMIN_PASSWORD;
   if (!adminPassword || adminPassword.length < 12) {
     console.error('Set ADMIN_PASSWORD (at least 12 characters), e.g.  ADMIN_PASSWORD=... node server.js');
     process.exit(1);
   }
   const port = Number(process.env.PORT) || 3000;
-  const { server } = createApp({ dbPath: process.env.DB_PATH || 'house.db', adminPassword });
+  const sendMail = gmailSender(process.env);
+  if (!sendMail) console.log('Email is off: set GMAIL_USER and GMAIL_APP_PASSWORD to turn it on.');
+  const { server } = createApp({ dbPath: process.env.DB_PATH || 'house.db', adminPassword, sendMail });
   server.listen(port, () => console.log(`House scheduler running at http://localhost:${port}/admin`));
 }
 

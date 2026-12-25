@@ -1,6 +1,6 @@
 # House Reservation Scheduler
 
-A tiny web app for letting friends reserve the guest rooms. One file, no dependencies, all data in `house.db`.
+A tiny web app for letting friends reserve the guest rooms. One file, one dependency (for email), all data in `house.db`.
 
 ## Put it on the internet (Fly.io, about $2–3/month)
 
@@ -31,14 +31,29 @@ One-time setup, ~10 minutes. Fly gives you HTTPS, a web address, and a disk for 
 
 5. Open `https://<name>.fly.dev/admin`, log in, and bookmark it for your parents.
 
-To ship a change later, run `fly deploy` again; the data is kept. If the house isn't in US Eastern time,
-change `TZ` in `fly.toml` (it decides when "today" starts). The app sleeps when nobody is using it, so the
+To ship a change later, run `fly deploy` again; the data is kept. The house time zone defaults to Mountain time;
+to change it, edit `TZ` in `fly.toml` (it decides when "today" starts). The app sleeps when nobody is using it, so the
 first visit after a quiet spell takes a second or two.
+
+## Email
+
+The app can email your parents when a guest books or cancels. It sends from a Gmail account:
+
+1. On that Google account, turn on 2-Step Verification, then create an app password at
+   https://myaccount.google.com/apppasswords (it's 16 letters).
+2. Give both to the server:
+
+       fly secrets set GMAIL_USER='house.account@gmail.com' GMAIL_APP_PASSWORD='abcdabcdabcdabcd'
+
+   (Locally, add `GMAIL_USER=… GMAIL_APP_PASSWORD=…` in front of `node server.js`.)
+3. On the admin page, enter the addresses to notify under **Email notifications**, save, and click
+   **Send a test email**.
 
 ## Run it on your own computer
 
 Needs Node.js 26 (what it's tested on; 22.13+ works but logs a harmless SQLite warning).
 
+    npm install
     ADMIN_PASSWORD='pick-a-long-one' node server.js
 
 Then open http://localhost:3000/admin. Optional: `PORT=8080`, `DB_PATH=/path/to/house.db`.

@@ -5,7 +5,7 @@ primary_region = "ewr"
 
 [env]
   DB_PATH = "/data/house.db"
-  TZ = "America/New_York"   # the house's time zone: decides when "today" starts
+  TZ = "America/Denver"     # the house's time zone (Mountain): decides when "today" starts
 
 [mounts]
   source = "house_data"
