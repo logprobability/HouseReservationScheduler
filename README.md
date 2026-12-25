@@ -54,8 +54,8 @@ Then open http://localhost:3000/admin. Optional: `PORT=8080`, `DB_PATH=/path/to/
   on it with the months either side.
 - **When we're home**: add the dates you'll be at the house. Guests see this on the calendar; it does not
   block bookings.
-- **Room notes**: put a note on one room (or the whole house) for a range of dates, e.g. "Being renovated".
-  Guests see it above the booking form and as a striped mark on the calendar. It does not block bookings.
+- **Close a room**: close one room (or the whole house) for a range of dates, with an optional reason like
+  "Being renovated". Nobody can book it then; guests see it as taken and can read the reason.
 - **Reservations**: guests reserve one room (Guest 1, Guest 2 or the Den) or the whole house. The app refuses overlapping
   bookings automatically. You can delete any reservation; guests can cancel only their own.
 - Dates are nights: "Arrive Jun 1, Leave Jun 3" is two nights, and someone else can arrive Jun 3.

@@ -53,12 +53,12 @@ function openDb(path) {
       note TEXT NOT NULL DEFAULT '',
       CHECK (check_in < check_out)
     );
-    CREATE TABLE IF NOT EXISTS room_notes (  -- e.g. "being renovated"; shown to guests, doesn't block bookings
+    CREATE TABLE IF NOT EXISTS closures (  -- the hosts close a room, e.g. while it's renovated: no bookings
       id INTEGER PRIMARY KEY,
       room TEXT NOT NULL CHECK (room IN ('A1', 'A2', 'B', 'ALL')),
       check_in TEXT NOT NULL,
       check_out TEXT NOT NULL,
-      note TEXT NOT NULL,
+      note TEXT NOT NULL DEFAULT '',  -- the reason guests see
       CHECK (check_in < check_out)
     );
     CREATE TABLE IF NOT EXISTS suggestions (  -- dates the hosts invite a guest to pick from
@@ -78,22 +78,35 @@ function openDb(path) {
       CHECK (check_in < check_out)
     );
   `);
+  // Room notes became closures; carry over any rows already entered.
+  if (db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'room_notes'").get()) {
+    db.exec(`BEGIN;
+      INSERT INTO closures (room, check_in, check_out, note) SELECT room, check_in, check_out, note FROM room_notes;
+      DROP TABLE room_notes;
+      COMMIT;`);
+  }
   return db;
 }
 
 // Returns null on success or an error message. The overlap check and insert share one
 // transaction so two simultaneous requests can never both get the same room.
+function overlaps(db, table, room, checkIn, checkOut) {
+  return db.prepare(`
+    SELECT * FROM ${table}
+    WHERE check_in < ? AND ? < check_out AND (? = 'ALL' OR room = 'ALL' OR room = ?)
+    ORDER BY check_in`).all(checkOut, checkIn, room, room);
+}
+
 function book(db, guestId, room, checkIn, checkOut, note) {
   db.exec('BEGIN IMMEDIATE');
   try {
-    const clash = db.prepare(`
-      SELECT room, check_in, check_out FROM reservations
-      WHERE check_in < ? AND ? < check_out AND (? = 'ALL' OR room = 'ALL' OR room = ?)
-      ORDER BY check_in LIMIT 1
-    `).get(checkOut, checkIn, room, room);
-    if (clash) {
+    const [closed] = overlaps(db, 'closures', room, checkIn, checkOut);
+    const [clash] = overlaps(db, 'reservations', room, checkIn, checkOut);
+    if (closed || clash) {
       db.exec('ROLLBACK');
-      return `Sorry, ${roomLabel(clash.room)} is already reserved ${clash.check_in} to ${clash.check_out}.`;
+      return closed
+        ? `Sorry, ${roomLabel(closed.room)} is closed ${closed.check_in} to ${closed.check_out}${closed.note ? ` (${closed.note})` : ''}.`
+        : `Sorry, ${roomLabel(clash.room)} is already reserved ${clash.check_in} to ${clash.check_out}.`;
     }
     db.prepare('INSERT INTO reservations (guest_id, room, check_in, check_out, note) VALUES (?, ?, ?, ?, ?)')
       .run(guestId, room, checkIn, checkOut, note);
@@ -144,7 +157,6 @@ function page(title, body) {
   table.month td { border: 1px solid #e3e3dd; background: #fff; height: 30px; text-align: center; }
   table.month td.empty { border: none; background: none; }
   table.month td.past { background: #f3f3ee; color: #bbb; }
-  table.month td.noted { background: repeating-linear-gradient(45deg, #f2cc8f, #f2cc8f 4px, #fbe7c6 4px, #fbe7c6 8px); font-weight: 700; }
   table.month td.blocked { background: #2b2b2b; color: #999; }
   table.month td.family { text-decoration: underline 3px #3d5a80; text-underline-offset: 3px; }
   table.month td.today { outline: 2px solid #2c6e49; outline-offset: -2px; }
@@ -189,8 +201,8 @@ function yearView(db, basePath, selected, focus) {
   const start = `${shown[0]}-01`, end = `${shiftMonth(shown.at(-1), 1)}-01`;
   const href = params => h(`${basePath}?${new URLSearchParams([...selected.map(r => ['rooms', r]), ...params])}#calendar`);
   const overlapping = sql => db.prepare(sql).all(end, start);
-  const nights = new Map(); // date -> { taken: Set of rooms, labels: [], notes: [], family }
-  const night = d => nights.get(d) ?? nights.set(d, { taken: new Set(), labels: [], notes: [], family: false }).get(d);
+  const nights = new Map(); // date -> { taken: Set of rooms, labels: [], family }
+  const night = d => nights.get(d) ?? nights.set(d, { taken: new Set(), labels: [], family: false }).get(d);
   const each = (row, fn) => {
     for (let d = row.check_in < start ? start : row.check_in; d < row.check_out && d < end; d = addDays(d, 1)) fn(night(d));
   };
@@ -199,8 +211,8 @@ function yearView(db, basePath, selected, focus) {
   for (const r of overlapping(`SELECT r.*, g.name FROM reservations r JOIN guests g ON g.id = r.guest_id WHERE r.check_in < ? AND ? < r.check_out`)) {
     each(r, n => { roomsOf(r.room).forEach(id => n.taken.add(id)); n.labels.push(`${r.name}: ${roomLabel(r.room)}`); });
   }
-  for (const r of overlapping('SELECT * FROM room_notes WHERE check_in < ? AND ? < check_out')) {
-    if (roomsOf(r.room).some(id => selected.includes(id))) each(r, n => n.notes.push(`${roomLabel(r.room)}: ${r.note}`));
+  for (const c of overlapping('SELECT * FROM closures WHERE check_in < ? AND ? < check_out')) {
+    each(c, n => { roomsOf(c.room).forEach(id => n.taken.add(id)); n.labels.push(`${roomLabel(c.room)} closed${c.note ? `: ${c.note}` : ''}`); });
   }
   for (const f of overlapping('SELECT * FROM family_stays WHERE check_in < ? AND ? < check_out')) {
     each(f, n => { n.family = true; n.labels.push(f.note ? `Family home (${f.note})` : 'Family home'); });
@@ -216,8 +228,8 @@ function yearView(db, basePath, selected, focus) {
       const d = `${month}-${String(i).padStart(2, '0')}`;
       const n = nights.get(d);
       const blocked = n && selected.some(id => n.taken.has(id));
-      const cls = [d < now && 'past', d === now && 'today', blocked && 'blocked', n?.notes.length && 'noted', n?.family && 'family'].filter(Boolean).join(' ');
-      const title = n ? [...n.labels, ...n.notes].join('\n') : '';
+      const cls = [d < now && 'past', d === now && 'today', blocked && 'blocked', n?.family && 'family'].filter(Boolean).join(' ');
+      const title = n ? n.labels.join('\n') : '';
       cells.push(`<td data-d="${d}"${cls ? ` class="${cls}"` : ''}${title ? ` title="${h(title)}"` : ''}>${i}${blocked ? '<span class="sr"> taken</span>' : ''}</td>`);
     }
     while (cells.length % 7) cells.push('<td class="empty"></td>');
@@ -234,7 +246,7 @@ function yearView(db, basePath, selected, focus) {
   ${focus ? `<input type="hidden" name="focus" value="${focus}">` : ''}
   <button>Update</button></fieldset></form>
 <p class="muted key">Dates are nights. Tick every room to see when the whole house is free. Click a month to zoom in.<br>
-  <span style="background:#2b2b2b"></span>Taken <span style="background:#f2cc8f"></span>Room note
+  <span style="background:#2b2b2b"></span>Taken or closed
   <span style="border:none;border-bottom:3px solid #3d5a80"></span>Family home</p>
 ${focus ? `<p><a href="${href([['focus', shiftMonth(focus, -1)]])}">← Earlier</a> &nbsp;·&nbsp;
   <a href="${href([])}">Show 12 months</a> &nbsp;·&nbsp; <a href="${href([['focus', shiftMonth(focus, 1)]])}">Later →</a></p>` : ''}
@@ -263,18 +275,18 @@ function groupBy(rows, key) {
   return [...groups.values()];
 }
 
-function upcomingNotes(db) {
-  return db.prepare('SELECT * FROM room_notes WHERE check_out > ? ORDER BY check_in').all(today());
+function upcomingClosures(db) {
+  return db.prepare('SELECT * FROM closures WHERE check_out > ? ORDER BY check_in').all(today());
 }
 
-function noteLine(n) {
-  return `<b>${h(roomLabel(n.room))}</b>, ${h(n.check_in)} to ${h(n.check_out)}: ${h(n.note)}`;
+function closureLine(c) {
+  return `<b>${h(roomLabel(c.room))}</b> closed ${h(c.check_in)} to ${h(c.check_out)}${c.note ? `: ${h(c.note)}` : ''}`;
 }
 
 function guestPage(db, guest, q) {
   const mine = db.prepare('SELECT * FROM reservations WHERE guest_id = ? AND check_out > ? ORDER BY check_in').all(guest.id, today());
   const base = `/g/${guest.token}`;
-  const notes = upcomingNotes(db);
+  const closures = upcomingClosures(db);
   const suggested = groupBy(db.prepare('SELECT * FROM suggestions WHERE guest_id = ? AND check_in >= ? ORDER BY check_in').all(guest.id, today()), 'batch');
   const coming = db.prepare(`SELECT r.*, g.name FROM reservations r JOIN guests g ON g.id = r.guest_id
     WHERE r.check_out > ? ORDER BY r.check_in`).all(today());
@@ -287,7 +299,7 @@ ${suggested.map(batch => `<section class="suggestion"><h2>Dates we'd love to hav
     ${dateFields(`s${sg.id}-`, { values: sg })}
     <div><button class="primary">Reserve these dates</button></div></form>`).join('')}</section>`).join('')}
 <h2>Make a reservation</h2>
-${notes.length ? `<p><b>Please note:</b></p><ul class="list">${notes.map(n => `<li>${noteLine(n)}</li>`).join('')}</ul>` : ''}
+${closures.length ? `<ul class="list">${closures.map(c => `<li>${closureLine(c)}</li>`).join('')}</ul>` : ''}
 <form method="post" action="${base}/book" class="row">
   ${roomSelect('b-')}
   ${dateFields('b-')}
@@ -307,7 +319,7 @@ function adminPage(db, q, origin) {
   const upcoming = db.prepare(`SELECT r.*, g.name FROM reservations r JOIN guests g ON g.id = r.guest_id
     WHERE r.check_out > ? ORDER BY r.check_in`).all(today());
   const family = db.prepare('SELECT * FROM family_stays WHERE check_out > ? ORDER BY check_in').all(today());
-  const notes = upcomingNotes(db);
+  const closures = upcomingClosures(db);
   const suggested = groupBy(db.prepare(`SELECT s.*, g.name, g.token FROM suggestions s JOIN guests g ON g.id = s.guest_id
     WHERE s.check_out > ? ORDER BY g.name, s.batch, s.check_in`).all(today()), 'batch');
   const linkBox = g => `<input class="link" readonly value="${h(origin)}/g/${h(g.token)}" onclick="this.select()" aria-label="Link for ${h(g.name)}">`;
@@ -322,12 +334,12 @@ function adminPage(db, q, origin) {
 ${family.length ? `<ul class="list">${family.map(f => `<li>${h(f.check_in)} to ${h(f.check_out)}${f.note ? ` (${h(f.note)})` : ''}
   ${post(`/admin/family/${f.id}/delete`, 'Remove', 'danger', 'Remove these dates?')}</li>`).join('')}</ul>` : '<p class="muted">No upcoming dates.</p>'}
 
-<h2>Room notes</h2>
-<p class="muted">Guests see these, e.g. "Being renovated" or "No heat yet". They don't stop anyone booking.</p>
-<form method="post" action="/admin/notes" class="row">${roomSelect('n-')}${dateFields('n-', { from: 'From', to: 'Until', note: 'Note', noteRequired: true })}
-  <div><button class="primary">Add note</button></div></form>
-${notes.length ? `<ul class="list">${notes.map(n => `<li>${noteLine(n)}
-  ${post(`/admin/notes/${n.id}/delete`, 'Remove', 'danger', 'Remove this note?')}</li>`).join('')}</ul>` : '<p class="muted">No upcoming notes.</p>'}
+<h2>Close a room</h2>
+<p class="muted">Nobody can book a closed room on those nights. Guests see the reason, e.g. "Being renovated".</p>
+<form method="post" action="/admin/closures" class="row">${roomSelect('c-')}${dateFields('c-', { from: 'From', to: 'Until', note: 'Reason (optional)' })}
+  <div><button class="primary">Close</button></div></form>
+${closures.length ? `<ul class="list">${closures.map(c => `<li>${closureLine(c)}
+  ${post(`/admin/closures/${c.id}/delete`, 'Reopen', 'danger', 'Reopen this room for those dates?')}</li>`).join('')}</ul>` : '<p class="muted">Nothing closed.</p>'}
 
 <h2>Suggest dates to a guest</h2>
 <p class="muted">Offer one to three date ranges; the guest picks one. They see them at the top of their usual link, so send them that link (shown below). Add a new person under Guests first.</p>
@@ -483,14 +495,14 @@ function createApp({ dbPath, adminPassword, loginDelayMs = 1000 }) {
           db.prepare('INSERT INTO family_stays (check_in, check_out, note) VALUES (?, ?, ?)').run(checkIn, checkOut, (f.get('note') || '').slice(0, 200));
           return redirect(withMsg('/admin', 'ok', 'Dates added.'));
         }
-        if (path === '/admin/notes') {
+        if (path === '/admin/closures') {
           const room = f.get('room'), checkIn = f.get('check_in'), checkOut = f.get('check_out');
-          const note = (f.get('note') || '').trim().slice(0, 200);
-          const err = (isRoom(room) ? null : 'Please choose a room.')
-            || validStay(checkIn, checkOut) || (note ? null : 'Please write the note.');
+          const err = (isRoom(room) ? null : 'Please choose a room.') || validStay(checkIn, checkOut);
           if (err) return redirect(withMsg('/admin', 'err', err));
-          db.prepare('INSERT INTO room_notes (room, check_in, check_out, note) VALUES (?, ?, ?, ?)').run(room, checkIn, checkOut, note);
-          return redirect(withMsg('/admin', 'ok', 'Note added.'));
+          db.prepare('INSERT INTO closures (room, check_in, check_out, note) VALUES (?, ?, ?, ?)').run(room, checkIn, checkOut, (f.get('note') || '').trim().slice(0, 200));
+          // Existing bookings are kept: the hosts decide whether to delete them.
+          const booked = overlaps(db, 'reservations', room, checkIn, checkOut).length;
+          return redirect(withMsg('/admin', 'ok', `${roomLabel(room)} closed.${booked ? ` ${booked} existing reservation${booked > 1 ? 's overlap' : ' overlaps'} those dates; delete ${booked > 1 ? 'them' : 'it'} below if needed.` : ''}`));
         }
         if (path === '/admin/suggestions') {
           const guest = db.prepare('SELECT * FROM guests WHERE id = ? AND token IS NOT NULL').get(Number(f.get('guest_id')));
@@ -513,9 +525,9 @@ function createApp({ dbPath, adminPassword, loginDelayMs = 1000 }) {
           db.prepare('DELETE FROM suggestions WHERE batch = ?').run(m[1]);
           return redirect(withMsg('/admin', 'ok', 'Suggestion withdrawn.'));
         }
-        if ((m = path.match(/^\/admin\/notes\/(\d+)\/delete$/))) {
-          db.prepare('DELETE FROM room_notes WHERE id = ?').run(Number(m[1]));
-          return redirect(withMsg('/admin', 'ok', 'Note removed.'));
+        if ((m = path.match(/^\/admin\/closures\/(\d+)\/delete$/))) {
+          db.prepare('DELETE FROM closures WHERE id = ?').run(Number(m[1]));
+          return redirect(withMsg('/admin', 'ok', 'Reopened.'));
         }
         if ((m = path.match(/^\/admin\/family\/(\d+)\/delete$/))) {
           db.prepare('DELETE FROM family_stays WHERE id = ?').run(Number(m[1]));

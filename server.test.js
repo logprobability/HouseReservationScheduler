@@ -57,17 +57,28 @@ test('booking rules, admin auth and guest isolation', async () => {
     await post('/admin/family', { check_in: future(50), check_out: future(60) }, cookie);
     assert.match(await book(ann, 'ALL', 52, 54), /ok=/);
 
-    // Room notes are shown to guests (list + calendar) but don't block bookings
-    assert.match(decodeURIComponent((await post('/admin/notes', { room: 'B', check_in: future(70), check_out: future(80), note: '' }, cookie)).headers.get('location')), /err=/);
-    await post('/admin/notes', { room: 'B', check_in: future(70), check_out: future(80), note: 'Being renovated' }, cookie);
-    assert.match(await book(ann, 'B', 72, 73), /ok=/);
+    // Closures block bookings for that room (and the whole house), and show as taken
+    const closeMsg = await post('/admin/closures', { room: 'B', check_in: future(70), check_out: future(80), note: 'Being renovated' }, cookie)
+      .then(r => decodeURIComponent(r.headers.get('location')));
+    assert.match(closeMsg, /ok=Den closed\.$/);
+    assert.match(await book(ann, 'B', 72, 73), /err=.*closed.*Being renovated/);
+    assert.match(await book(ann, 'ALL', 79, 81), /err=.*closed/);
+    assert.match(await book(ann, 'A1', 72, 73), /ok=/);                         // other rooms stay open
+    assert.match(await book(ann, 'B', 80, 81), /ok=/);                          // reopens on the "until" night
+    assert.ok((await (await fetch(`${base}/g/${ann.token}`)).text()).includes('Being renovated'));
     const cell = async (g, d, query = '') => {
       const html = await (await fetch(`${base}/g/${g.token}${query}`)).text();
       return html.match(new RegExp(`<td data-d="${future(d)}"[^>]*>`))[0];
     };
-    assert.ok((await (await fetch(`${base}/g/${ann.token}`)).text()).includes('Being renovated'));
-    assert.match(await cell(ann, 75), /class="[^"]*noted/);
-    assert.doesNotMatch(await cell(ann, 75, '?rooms=A1'), /noted/);              // note is on a room not selected
+    assert.match(await cell(ann, 75, '?rooms=B'), /class="[^"]*blocked/);
+    assert.doesNotMatch(await cell(ann, 75, '?rooms=A2'), /blocked/);
+    assert.match(await post('/admin/closures', { room: 'A1', check_in: future(72), check_out: future(73) }, cookie)
+      .then(r => decodeURIComponent(r.headers.get('location'))), /1 existing reservation overlaps/);
+    const closure = db.prepare("SELECT id FROM closures WHERE room = 'B'").get();
+    await post(`/admin/closures/${closure.id}/delete`, {});                     // needs the admin cookie
+    assert.ok(db.prepare('SELECT 1 FROM closures WHERE id = ?').get(closure.id));
+    await post(`/admin/closures/${closure.id}/delete`, {}, cookie);
+    assert.match(await book(ann, 'B', 72, 73), /ok=/);
 
     // Year view blacks out a night only when a selected room is taken
     assert.match(await cell(ann, 14), /class="[^"]*blocked/);                    // A1 taken that night
@@ -82,11 +93,6 @@ test('booking rules, admin auth and guest isolation', async () => {
     assert.match(focused, new RegExp(`<table class="month current"><caption><a href="[^"]*focus=${month}`));
     assert.match(focused, /rooms=B&amp;focus=/);
     assert.equal((await (await fetch(`${base}/g/${ann.token}?focus=2027-13`)).text()).match(/<table class="month/g).length, 12);
-    const note = db.prepare('SELECT id FROM room_notes').get();
-    await post(`/admin/notes/${note.id}/delete`, {});                         // needs the admin cookie
-    assert.ok(db.prepare('SELECT 1 FROM room_notes').get());
-    await post(`/admin/notes/${note.id}/delete`, {}, cookie);
-    assert.ok(!db.prepare('SELECT 1 FROM room_notes').get());
 
     // Suggested dates: shown only to that guest, booked with a note, then the whole batch clears
     const suggest = form => post('/admin/suggestions', form, cookie).then(r => decodeURIComponent(r.headers.get('location')));
