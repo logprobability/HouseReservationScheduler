@@ -37,17 +37,23 @@ first visit after a quiet spell takes a second or two.
 
 ## Email
 
-The app can email your parents when a guest books or cancels. It sends from a Gmail account:
+The app can email your parents when a guest books or cancels. It sends from a personal Gmail account using
+an **app password** (Google stopped accepting regular passwords for this in March 2025; app passwords
+still work). A new Gmail account just for the house keeps your parents' own password out of it.
 
-1. On that Google account, turn on 2-Step Verification, then create an app password at
-   https://myaccount.google.com/apppasswords (it's 16 letters).
-2. Give both to the server:
+1. Sign in to the sending Gmail account and turn on 2-Step Verification
+   (https://myaccount.google.com/security).
+2. Create an app password at https://myaccount.google.com/apppasswords (name it e.g. "House
+   reservations"). Copy the 16 letters; Google shows them only once.
+3. Give both to the server (spaces in the app password are fine):
 
-       fly secrets set GMAIL_USER='house.account@gmail.com' GMAIL_APP_PASSWORD='abcdabcdabcdabcd'
+       fly secrets set GMAIL_USER='house.account@gmail.com' GMAIL_APP_PASSWORD='abcd efgh ijkl mnop'
 
    (Locally, add `GMAIL_USER=… GMAIL_APP_PASSWORD=…` in front of `node server.js`.)
-3. On the admin page, enter the addresses to notify under **Email notifications**, save, and click
-   **Send a test email**.
+4. On the admin page, enter the addresses to notify under **Email notifications**, save, and click
+   **Send a test email**. If it fails, the message says what to fix.
+
+Changing that Google account's password cancels its app passwords; create a new one and repeat step 3.
 
 ## Run it on your own computer
 
@@ -64,16 +70,19 @@ Then open http://localhost:3000/admin. Optional: `PORT=8080`, `DB_PATH=/path/to/
   key — no account or password needed. If a link leaks, click "Turn off link" and give them a new one.
 - **Suggest dates**: pick a guest (new or existing), optionally a room, and up to three date ranges. They
   appear at the top of that guest's usual link; the guest picks one, can add a note, and the rest clear.
-- **Calendar**: the next 12 months on one page. Tick the rooms you care about; nights when any of them is
-  taken are blacked out, so the white nights are when they're all free. Click a month name to zoom in
-  on it with the months either side.
-- **When we're home**: add the dates you'll be at the house. Guests see this on the calendar; it does not
-  block bookings.
+- **Calendar**: the next 12 months on one page. Tick the rooms you care about; days when any of them is
+  taken are blacked out, so the white days are when they're all free. Click a month name to zoom in
+  on it with the months either side; there you can drag across days (or click a first and a last day) and
+  send the range to any date form on the page with its "Use for" button. Guests see which days are taken,
+  never who has booked them; their own bookings show in green, with their notes. The calendar starts with Guest 1 and Guest 2 ticked.
+- **When we're home**: add the dates you'll be at the house. Guests can't book the Primary room (or the
+  whole house) then; the guest rooms stay open.
 - **Close a room**: close one room (or the whole house) for a range of dates, with an optional reason like
-  "Being renovated". Nobody can book it then; guests see it as taken and can read the reason.
-- **Reservations**: guests reserve one room (Guest 1, Guest 2 or the Den) or the whole house. The app refuses overlapping
-  bookings automatically. You can delete any reservation; guests can cancel only their own.
-- Dates are nights: "Arrive Jun 1, Leave Jun 3" is two nights, and someone else can arrive Jun 3.
+  "Being renovated" that only you see. Nobody can book it then; guests just see it as unavailable.
+- **Reservations**: guests reserve one room (Guest 1, Guest 2, the Den, or Primary while you're away) or the
+  whole house. The app refuses overlapping bookings automatically. You can delete any reservation; guests
+  can cancel only their own.
+- Date ranges include both ends: "Jun 1 to Jun 3" takes Jun 1, 2 and 3, and someone else can start Jun 4.
 
 Room names are at the top of `server.js` (`ROOMS`) — edit the labels, not the keys.
 

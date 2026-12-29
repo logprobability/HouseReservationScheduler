@@ -4,9 +4,11 @@ const crypto = require('node:crypto');
 const { DatabaseSync } = require('node:sqlite');
 const nodemailer = require('nodemailer');
 
-// Edit these names to match the house. The keys (A1, A2, B) are stored in the database, so don't change those.
-const ROOMS = { A1: 'Guest 1', A2: 'Guest 2', B: 'Den' };
-const ALL = 'ALL';
+// Edit these names to match the house. The keys (A1, A2, B, P) are stored in the database, so don't change those.
+const ROOMS = { A1: 'Guest 1', A2: 'Guest 2', B: 'Den', P: 'Primary' };
+const PRIMARY = 'P';   // the family's own room: guests can book it only while the family is away
+const ALL = 'ALL';     // every room, Primary included
+const ROOM_CHECK = `room IN (${[...Object.keys(ROOMS), ALL].map(r => `'${r}'`).join(', ')})`;
 
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 
@@ -36,10 +38,21 @@ function roomLabel(room) {
   return room === ALL ? 'Whole house (all rooms)' : ROOMS[room];
 }
 
+function roomsOf(room) {
+  return room === ALL ? Object.keys(ROOMS) : [room];
+}
+
 function openDb(path) {
   const db = new DatabaseSync(path);
+  db.exec('PRAGMA foreign_keys = ON');
+  // A table whose room CHECK predates the current ROOMS is rebuilt so new rooms can be stored.
+  const stale = ['reservations', 'closures', 'suggestions'].filter(t => {
+    const sql = db.prepare('SELECT sql FROM sqlite_master WHERE name = ?').get(t)?.sql;
+    return sql && !sql.includes(ROOM_CHECK);
+  });
+  db.exec('BEGIN');
+  for (const t of stale) db.exec(`ALTER TABLE ${t} RENAME TO ${t}_old`);
   db.exec(`
-    PRAGMA foreign_keys = ON;
     CREATE TABLE IF NOT EXISTS guests (
       id INTEGER PRIMARY KEY,
       name TEXT NOT NULL,
@@ -48,15 +61,15 @@ function openDb(path) {
     CREATE TABLE IF NOT EXISTS reservations (
       id INTEGER PRIMARY KEY,
       guest_id INTEGER NOT NULL REFERENCES guests(id),
-      room TEXT NOT NULL CHECK (room IN ('A1', 'A2', 'B', 'ALL')),
+      room TEXT NOT NULL CHECK (${ROOM_CHECK}),
       check_in TEXT NOT NULL,
-      check_out TEXT NOT NULL,     -- exclusive: the guest leaves this morning
+      check_out TEXT NOT NULL,     -- exclusive (the day after the last day); pages show inclusive ranges
       note TEXT NOT NULL DEFAULT '',
       CHECK (check_in < check_out)
     );
     CREATE TABLE IF NOT EXISTS closures (  -- the hosts close a room, e.g. while it's renovated: no bookings
       id INTEGER PRIMARY KEY,
-      room TEXT NOT NULL CHECK (room IN ('A1', 'A2', 'B', 'ALL')),
+      room TEXT NOT NULL CHECK (${ROOM_CHECK}),
       check_in TEXT NOT NULL,
       check_out TEXT NOT NULL,
       note TEXT NOT NULL DEFAULT '',  -- the reason guests see
@@ -66,7 +79,7 @@ function openDb(path) {
       id INTEGER PRIMARY KEY,
       guest_id INTEGER NOT NULL REFERENCES guests(id),
       batch TEXT NOT NULL,         -- ranges suggested together are alternatives: booking one clears the batch
-      room TEXT CHECK (room IN ('A1', 'A2', 'B', 'ALL')),  -- NULL: the guest chooses
+      room TEXT CHECK (${ROOM_CHECK}),  -- NULL: the guest chooses
       check_in TEXT NOT NULL,
       check_out TEXT NOT NULL,
       CHECK (check_in < check_out)
@@ -83,6 +96,8 @@ function openDb(path) {
       CHECK (check_in < check_out)
     );
   `);
+  for (const t of stale) db.exec(`INSERT INTO ${t} SELECT * FROM ${t}_old; DROP TABLE ${t}_old;`);
+  db.exec('COMMIT');
   // Room notes became closures; carry over any rows already entered.
   if (db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'room_notes'").get()) {
     db.exec(`BEGIN;
@@ -93,8 +108,6 @@ function openDb(path) {
   return db;
 }
 
-// Returns null on success or an error message. The overlap check and insert share one
-// transaction so two simultaneous requests can never both get the same room.
 function overlaps(db, table, room, checkIn, checkOut) {
   return db.prepare(`
     SELECT * FROM ${table}
@@ -102,16 +115,23 @@ function overlaps(db, table, room, checkIn, checkOut) {
     ORDER BY check_in`).all(checkOut, checkIn, room, room);
 }
 
+function familyHome(db, checkIn, checkOut) {
+  return db.prepare('SELECT * FROM family_stays WHERE check_in < ? AND ? < check_out ORDER BY check_in').all(checkOut, checkIn);
+}
+
+// Returns null on success or an error message. The checks and insert share one
+// transaction so two simultaneous requests can never both get the same room.
 function book(db, guestId, room, checkIn, checkOut, note) {
   db.exec('BEGIN IMMEDIATE');
   try {
     const [closed] = overlaps(db, 'closures', room, checkIn, checkOut);
     const [clash] = overlaps(db, 'reservations', room, checkIn, checkOut);
-    if (closed || clash) {
+    const [home] = roomsOf(room).includes(PRIMARY) ? familyHome(db, checkIn, checkOut) : [];
+    if (closed || clash || home) {
       db.exec('ROLLBACK');
-      return closed
-        ? `Sorry, ${roomLabel(closed.room)} is closed ${closed.check_in} to ${closed.check_out}${closed.note ? ` (${closed.note})` : ''}.`
-        : `Sorry, ${roomLabel(clash.room)} is already reserved ${clash.check_in} to ${clash.check_out}.`;
+      if (closed) return `Sorry, ${roomLabel(closed.room)} isn't available ${rangeText(closed)}.`;
+      if (clash) return `Sorry, ${roomLabel(clash.room)} is already reserved ${rangeText(clash)}.`;
+      return `Sorry, ${ROOMS[PRIMARY]} is only available while the family is away, and they're home ${rangeText(home)}.`;
     }
     db.prepare('INSERT INTO reservations (guest_id, room, check_in, check_out, note) VALUES (?, ?, ?, ?, ?)')
       .run(guestId, room, checkIn, checkOut, note);
@@ -123,19 +143,46 @@ function book(db, guestId, room, checkIn, checkOut, note) {
   }
 }
 
-function validStay(checkIn, checkOut) {
-  if (!isDate(checkIn) || !isDate(checkOut)) return 'Please choose both dates.';
-  if (checkIn >= checkOut) return 'Check-out must be after check-in.';
-  return null;
+// Forms take inclusive ranges (first day through last day); rows store the day after the last day.
+// Returns { checkIn, checkOut } or { error }.
+function parseRange(firstDay, lastDay) {
+  if (!isDate(firstDay) || !isDate(lastDay)) return { error: 'Please choose both dates.' };
+  if (lastDay < firstDay) return { error: 'The last day can\'t be before the first day.' };
+  return { checkIn: firstDay, checkOut: addDays(lastDay, 1) };
+}
+
+function lastDay(row) {
+  return addDays(row.check_out, -1);
+}
+
+function rangeText(row) {
+  return `${row.check_in} to ${lastDay(row)}`;
 }
 
 // ---------- Email ----------
 
 // Sends through a Gmail account with an app password; null when the server isn't set up for email.
-function gmailSender({ GMAIL_USER: user, GMAIL_APP_PASSWORD: pass }) {
+// Google stopped accepting regular account passwords over SMTP on March 14, 2025; app passwords still work.
+function gmailSender({ GMAIL_USER: user, GMAIL_APP_PASSWORD: password }) {
+  const pass = (password || '').replace(/\s+/g, '');   // Google shows it as "abcd efgh ijkl mnop"
   if (!user || !pass) return null;
   const transport = nodemailer.createTransport({ service: 'gmail', auth: { user, pass } });
   return message => transport.sendMail({ from: `House reservations <${user}>`, ...message });
+}
+
+// Turns Gmail's sign-in refusals into something the admins can act on.
+function explainEmailError(e) {
+  const text = `${e.responseCode || ''} ${e.response || e.message}`;
+  if (/\b534\b|5\.7\.9|Application-specific password/i.test(text)) {
+    return 'Gmail needs an app password, not the regular Gmail password. Create one at myaccount.google.com/apppasswords (2-Step Verification must be on) and set it as GMAIL_APP_PASSWORD.';
+  }
+  if (/WebLoginRequired|web browser/i.test(text)) {
+    return 'Google blocked this sign-in. Work or school accounts often can\'t use app passwords; use a personal Gmail account.';
+  }
+  if (/BadCredentials|5\.7\.8/i.test(text)) {
+    return 'Gmail didn\'t accept the address and app password. Check GMAIL_USER, then create a new app password and set it again.';
+  }
+  return e.message;
 }
 
 const EMAIL_RE = /^[^\s@<>,;"]+@[^\s@<>,;"]+\.[^\s@<>,;"]+$/;
@@ -172,8 +219,8 @@ function prettyDate(date) {
 }
 
 function stayText(r) {
-  const nights = Math.round((new Date(r.check_out) - new Date(r.check_in)) / 864e5);
-  return `${roomLabel(r.room)}, ${prettyDate(r.check_in)} to ${prettyDate(r.check_out)} (${nights} night${nights > 1 ? 's' : ''})`;
+  const days = Math.round((new Date(r.check_out) - new Date(r.check_in)) / 864e5);
+  return `${roomLabel(r.room)}, ${prettyDate(r.check_in)} to ${prettyDate(lastDay(r))} (${days} day${days > 1 ? 's' : ''})`;
 }
 
 // ---------- HTML ----------
@@ -210,8 +257,16 @@ function page(title, body) {
   table.month td.empty { border: none; background: none; }
   table.month td.past { background: #f3f3ee; color: #bbb; }
   table.month td.blocked { background: #2b2b2b; color: #999; }
+  table.month td.blocked.mine { background: #2c6e49; color: #fff; }
   table.month td.family { text-decoration: underline 3px #3d5a80; text-underline-offset: 3px; }
   table.month td.today { outline: 2px solid #2c6e49; outline-offset: -2px; }
+  .year.focused td[data-d]:not(.past) { cursor: pointer; user-select: none; -webkit-user-select: none; touch-action: manipulation; }
+  table.month td.picked { background: #b7dfc5; color: #123; box-shadow: inset 0 0 0 2px #2c6e49; }
+  table.month td.blocked.picked { background: #5d7d68; color: #fff; }
+  .pick { position: sticky; bottom: 0; z-index: 1; background: #f3faf5; border: 1px solid #9c9; border-radius: 6px; padding: .4em .8em; margin: 1em 0; font-size: 15px; }
+  .pick button { font-size: 14px; padding: .2em .6em; }
+  .pick-clear { margin-left: .5em; }
+  .pick-targets { display: flex; flex-wrap: wrap; gap: .4em; margin-top: .35em; }
   .key span { display: inline-block; width: 1em; height: 1em; vertical-align: -2px; border: 1px solid #ccc; margin: 0 .3em 0 1em; }
   .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
   .suggestion { border: 1px solid #9c9; background: #f3faf5; border-radius: 6px; padding: .2em 1em 1em; margin: 1em 0; }
@@ -233,10 +288,87 @@ function shiftMonth(month, delta) {
   return new Date(Date.UTC(y, m - 1 + delta, 1)).toISOString().slice(0, 7);
 }
 
-// The room checkboxes above the year view; none ticked means all rooms.
+// Runs in the browser on the focused calendar: drag across days (or click a first and a last day)
+// to select a range, then copy it into any date form on the page. Typing dates still works without it.
+function datePicker() {
+  const year = document.querySelector('.year.focused');
+  const bar = document.querySelector('.pick');
+  if (!year || !bar) return;
+  const key = 'pick:' + location.pathname;
+  const isDay = d => typeof d === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(d);
+  let sel = null, anchor = null, dragging = false;
+  try {
+    sel = JSON.parse(sessionStorage.getItem(key));
+    if (!sel || !isDay(sel.a) || !isDay(sel.b)) sel = null;
+  } catch { sel = null; }
+  const cellAt = el => {
+    const td = el && el.closest ? el.closest('.year.focused td[data-d]') : null;
+    return td && !td.classList.contains('past') ? td : null;
+  };
+  const order = (a, b) => (a <= b ? { a, b } : { a: b, b: a });
+  const fmt = d => new Date(d + 'T00:00:00Z').toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric', timeZone: 'UTC' });
+  const count = r => Math.round((Date.parse(r.b) - Date.parse(r.a)) / 864e5) + 1;
+
+  function render() {
+    let taken = false;
+    for (const td of year.querySelectorAll('td[data-d]')) {
+      const on = !!sel && sel.a <= td.dataset.d && td.dataset.d <= sel.b;
+      td.classList.toggle('picked', on);
+      if (on && td.classList.contains('blocked')) taken = true;
+    }
+    bar.hidden = !sel;
+    if (sel) {
+      const n = count(sel);
+      bar.querySelector('.pick-text').textContent =
+        'Selected ' + fmt(sel.a) + (sel.b !== sel.a ? ' to ' + fmt(sel.b) : '') + ' (' + n + (n > 1 ? ' days)' : ' day)');
+      bar.querySelector('.pick-hint').hidden = sel.a !== sel.b;
+      bar.querySelector('.pick-warn').hidden = !taken;
+    }
+    try { sel ? sessionStorage.setItem(key, JSON.stringify(sel)) : sessionStorage.removeItem(key); } catch {}
+  }
+
+  year.addEventListener('pointerdown', e => {
+    const td = cellAt(e.target);
+    if (!td || e.button) return;
+    e.preventDefault();
+    const d = td.dataset.d;
+    if (sel && e.shiftKey) sel = order(anchor || sel.a, d);
+    else if (sel && sel.a === sel.b && d !== sel.a) sel = order(sel.a, d);   // second click makes a range
+    else { anchor = d; sel = { a: d, b: d }; dragging = true; }
+    render();
+  });
+  document.addEventListener('pointermove', e => {
+    if (!dragging) return;
+    const td = cellAt(document.elementFromPoint(e.clientX, e.clientY));
+    if (td) { sel = order(anchor, td.dataset.d); render(); }
+  });
+  const stop = () => { dragging = false; };
+  document.addEventListener('pointerup', stop);
+  document.addEventListener('pointercancel', stop);
+  bar.querySelector('.pick-clear').addEventListener('click', () => { sel = anchor = null; render(); });
+
+  for (const first of document.querySelectorAll('input[data-range-label]')) {
+    const use = document.createElement('button');
+    use.type = 'button';
+    use.textContent = 'Use for: ' + first.dataset.rangeLabel;
+    use.addEventListener('click', () => {
+      first.value = sel.a;
+      document.getElementById(first.id.replace(/in$/, 'out')).value = sel.b;
+      first.form.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      first.focus({ preventScroll: true });
+    });
+    bar.querySelector('.pick-targets').append(use);
+  }
+  render();
+}
+
+// Rooms ticked in the calendar when none are chosen: the two guest bedrooms.
+const DEFAULT_CALENDAR_ROOMS = ['A1', 'A2'];
+
+// The room checkboxes above the year view.
 function selectedRooms(q) {
   const rooms = q.getAll('rooms').filter(r => Object.hasOwn(ROOMS, r));
-  return rooms.length ? rooms : Object.keys(ROOMS);
+  return rooms.length ? rooms : DEFAULT_CALENDAR_ROOMS;
 }
 
 // The month clicked on in the calendar, or null for the 12-month view.
@@ -246,28 +378,38 @@ function focusedMonth(q) {
 }
 
 // Twelve months from this one, or a focused month with its neighbours.
-// A night is blacked out when any selected room is taken.
-function yearView(db, basePath, selected, focus) {
+// A day is blacked out when any selected room is taken. `viewer` is 'admin' or the guest looking:
+// only admins see who has booked and why a room is closed; a guest sees their own bookings and notes.
+function yearView(db, basePath, selected, focus, viewer) {
+  const admin = viewer === 'admin';
   const shown = focus ? [-1, 0, 1].map(i => shiftMonth(focus, i))
     : Array.from({ length: 12 }, (_, i) => shiftMonth(today().slice(0, 7), i));
   const start = `${shown[0]}-01`, end = `${shiftMonth(shown.at(-1), 1)}-01`;
   const href = params => h(`${basePath}?${new URLSearchParams([...selected.map(r => ['rooms', r]), ...params])}#calendar`);
   const overlapping = sql => db.prepare(sql).all(end, start);
-  const nights = new Map(); // date -> { taken: Set of rooms, labels: [], family }
-  const night = d => nights.get(d) ?? nights.set(d, { taken: new Set(), labels: [], family: false }).get(d);
+  const nights = new Map(); // date -> { taken: Set of rooms, mine: Set of rooms, labels: [], family }
+  const night = d => nights.get(d) ?? nights.set(d, { taken: new Set(), mine: new Set(), labels: [], family: false }).get(d);
   const each = (row, fn) => {
     for (let d = row.check_in < start ? start : row.check_in; d < row.check_out && d < end; d = addDays(d, 1)) fn(night(d));
   };
-  const roomsOf = room => room === ALL ? Object.keys(ROOMS) : [room];
 
   for (const r of overlapping(`SELECT r.*, g.name FROM reservations r JOIN guests g ON g.id = r.guest_id WHERE r.check_in < ? AND ? < r.check_out`)) {
-    each(r, n => { roomsOf(r.room).forEach(id => n.taken.add(id)); n.labels.push(`${r.name}: ${roomLabel(r.room)}`); });
+    const mine = !admin && r.guest_id === viewer.id;
+    const label = admin ? `${r.name}: ${roomLabel(r.room)}`
+      : mine ? `Your booking: ${roomLabel(r.room)}${r.note ? ` (${r.note})` : ''}` : `Reserved: ${roomLabel(r.room)}`;
+    each(r, n => {
+      roomsOf(r.room).forEach(id => { n.taken.add(id); if (mine) n.mine.add(id); });
+      n.labels.push(label);
+    });
   }
   for (const c of overlapping('SELECT * FROM closures WHERE check_in < ? AND ? < check_out')) {
-    each(c, n => { roomsOf(c.room).forEach(id => n.taken.add(id)); n.labels.push(`${roomLabel(c.room)} closed${c.note ? `: ${c.note}` : ''}`); });
+    each(c, n => {
+      roomsOf(c.room).forEach(id => n.taken.add(id));
+      n.labels.push(admin ? `${roomLabel(c.room)} closed${c.note ? `: ${c.note}` : ''}` : `Unavailable: ${roomLabel(c.room)}`);
+    });
   }
   for (const f of overlapping('SELECT * FROM family_stays WHERE check_in < ? AND ? < check_out')) {
-    each(f, n => { n.family = true; n.labels.push(f.note ? `Family home (${f.note})` : 'Family home'); });
+    each(f, n => { n.family = true; n.taken.add(PRIMARY); n.labels.push(f.note ? `Family home (${f.note})` : 'Family home'); });
   }
 
   const now = today();
@@ -280,7 +422,8 @@ function yearView(db, basePath, selected, focus) {
       const d = `${month}-${String(i).padStart(2, '0')}`;
       const n = nights.get(d);
       const blocked = n && selected.some(id => n.taken.has(id));
-      const cls = [d < now && 'past', d === now && 'today', blocked && 'blocked', n?.family && 'family'].filter(Boolean).join(' ');
+      const mine = n && selected.some(id => n.mine.has(id));
+      const cls = [d < now && 'past', d === now && 'today', blocked && 'blocked', mine && 'mine', n?.family && 'family'].filter(Boolean).join(' ');
       const title = n ? n.labels.join('\n') : '';
       cells.push(`<td data-d="${d}"${cls ? ` class="${cls}"` : ''}${title ? ` title="${h(title)}"` : ''}>${i}${blocked ? '<span class="sr"> taken</span>' : ''}</td>`);
     }
@@ -293,24 +436,34 @@ function yearView(db, basePath, selected, focus) {
   });
 
   return `<h2 id="calendar">Calendar</h2>
-<form method="get" action="${basePath}#calendar"><fieldset><legend>Show nights when these rooms are all free</legend>
+<form method="get" action="${basePath}#calendar"><fieldset><legend>Show days when these rooms are all free</legend>
   ${Object.entries(ROOMS).map(([id, label]) => `<label><input type="checkbox" name="rooms" value="${id}"${selected.includes(id) ? ' checked' : ''}> ${h(label)}</label>`).join('')}
   ${focus ? `<input type="hidden" name="focus" value="${focus}">` : ''}
   <button>Update</button></fieldset></form>
-<p class="muted key">Dates are nights. Tick every room to see when the whole house is free. Click a month to zoom in.<br>
-  <span style="background:#2b2b2b"></span>Taken or closed
+<p class="muted key">Tick every room to see when the whole house is free. ${focus
+    ? 'To pick dates, drag across days, or click a first and then a last day.'
+    : 'Click a month to zoom in and pick dates on it.'}<br>
+  <span style="background:#2b2b2b"></span>Taken or closed${admin ? '' : '\n  <span style="background:#2c6e49"></span>Your booking'}
   <span style="border:none;border-bottom:3px solid #3d5a80"></span>Family home</p>
 ${focus ? `<p><a href="${href([['focus', shiftMonth(focus, -1)]])}">← Earlier</a> &nbsp;·&nbsp;
   <a href="${href([])}">Show 12 months</a> &nbsp;·&nbsp; <a href="${href([['focus', shiftMonth(focus, 1)]])}">Later →</a></p>` : ''}
-<div class="year${focus ? ' focused' : ''}">${months.join('')}</div>`;
+<div class="year${focus ? ' focused' : ''}">${months.join('')}</div>
+${focus ? `<div class="pick" hidden><span class="pick-text" role="status"></span>
+  <button type="button" class="pick-clear">Clear selection</button>
+  <span class="pick-hint muted">Click another day to make it a range.</span>
+  <span class="pick-warn" hidden>Some of these days are taken for the rooms ticked above.</span>
+  <div class="pick-targets"></div></div>
+<script>(${datePicker})();</script>` : ''}`;
 }
 
 // `prefix` keeps element ids unique when a page has several of these forms.
 // `note: null` leaves out the note field.
-function dateFields(prefix, { from = 'Arrive', to = 'Leave', note = 'Note (optional)', noteRequired = false, required = true, values = {} } = {}) {
+// Both dates are included: `values` is a stored row, shown as first day through last day.
+// `label` names the form in the calendar's "Use for" buttons.
+function dateFields(prefix, { label, from = 'First day', to = 'Last day', note = 'Note (optional)', noteRequired = false, required = true, values = null } = {}) {
   const req = required ? ' required' : '';
-  return `<div><label for="${prefix}in">${from}</label><input type="date" id="${prefix}in" name="check_in" value="${h(values.check_in)}"${req}></div>
-<div><label for="${prefix}out">${to}</label><input type="date" id="${prefix}out" name="check_out" value="${h(values.check_out)}"${req}></div>
+  return `<div><label for="${prefix}in">${from}</label><input type="date" id="${prefix}in" name="first_day" value="${h(values?.check_in)}" data-range-label="${h(label)}"${req}></div>
+<div><label for="${prefix}out">${to}</label><input type="date" id="${prefix}out" name="last_day" value="${values ? lastDay(values) : ''}"${req}></div>
 ${note === null ? '' : `<div><label for="${prefix}note">${note}</label><input id="${prefix}note" name="note" maxlength="200"${noteRequired ? ' required' : ''}></div>`}`;
 }
 
@@ -318,7 +471,7 @@ ${note === null ? '' : `<div><label for="${prefix}note">${note}</label><input id
 function roomSelect(prefix, choose = '') {
   return `<div><label for="${prefix}room">Room</label><select id="${prefix}room" name="room">
     ${choose ? `<option value="">${h(choose)}</option>` : ''}
-    ${[...Object.keys(ROOMS), ALL].map(id => `<option value="${id}">${h(roomLabel(id))}</option>`).join('')}</select></div>`;
+    ${[...Object.keys(ROOMS), ALL].map(id => `<option value="${id}">${h(roomLabel(id))}${roomsOf(id).includes(PRIMARY) ? ' (only while the family is away)' : ''}</option>`).join('')}</select></div>`;
 }
 
 function groupBy(rows, key) {
@@ -332,37 +485,31 @@ function upcomingClosures(db) {
 }
 
 function closureLine(c) {
-  return `<b>${h(roomLabel(c.room))}</b> closed ${h(c.check_in)} to ${h(c.check_out)}${c.note ? `: ${h(c.note)}` : ''}`;
+  return `<b>${h(roomLabel(c.room))}</b> closed ${h(rangeText(c))}${c.note ? `: ${h(c.note)}` : ''}`;
 }
 
 function guestPage(db, guest, q) {
   const mine = db.prepare('SELECT * FROM reservations WHERE guest_id = ? AND check_out > ? ORDER BY check_in').all(guest.id, today());
   const base = `/g/${guest.token}`;
-  const closures = upcomingClosures(db);
   const suggested = groupBy(db.prepare('SELECT * FROM suggestions WHERE guest_id = ? AND check_in >= ? ORDER BY check_in').all(guest.id, today()), 'batch');
-  const coming = db.prepare(`SELECT r.*, g.name FROM reservations r JOIN guests g ON g.id = r.guest_id
-    WHERE r.check_out > ? ORDER BY r.check_in`).all(today());
   return page('Reserve a room', `<h1>Hi ${h(guest.name)}!</h1>${message(q)}
 ${suggested.map(batch => `<section class="suggestion"><h2>Dates we'd love to have you</h2>
   ${batch.length > 1 ? '<p>Pick whichever works best.</p>' : ''}
-  ${batch.map(sg => `<form method="post" action="${base}/book" class="row">
+  ${batch.map((sg, i) => `<form method="post" action="${base}/book" class="row">
     <input type="hidden" name="suggestion_id" value="${sg.id}">
     ${sg.room ? `<input type="hidden" name="room" value="${sg.room}"><div><b>${h(roomLabel(sg.room))}</b></div>` : roomSelect(`s${sg.id}-`)}
-    ${dateFields(`s${sg.id}-`, { values: sg })}
+    ${dateFields(`s${sg.id}-`, { values: sg, label: batch.length > 1 ? `suggested dates (option ${i + 1})` : 'suggested dates' })}
     <div><button class="primary">Reserve these dates</button></div></form>`).join('')}</section>`).join('')}
 <h2>Make a reservation</h2>
-${closures.length ? `<ul class="list">${closures.map(c => `<li>${closureLine(c)}</li>`).join('')}</ul>` : ''}
 <form method="post" action="${base}/book" class="row">
   ${roomSelect('b-')}
-  ${dateFields('b-')}
+  ${dateFields('b-', { label: 'make a reservation' })}
   <div><button class="primary">Reserve</button></div>
 </form>
 <h2>Your upcoming reservations</h2>
-${mine.length ? `<ul class="list">${mine.map(r => `<li>${h(roomLabel(r.room))}, ${h(r.check_in)} to ${h(r.check_out)}
+${mine.length ? `<ul class="list">${mine.map(r => `<li>${h(roomLabel(r.room))}, ${h(rangeText(r))}${r.note ? ` <span class="muted">(${h(r.note)})</span>` : ''}
   <form class="inline" method="post" action="${base}/cancel/${r.id}" onsubmit="return confirm('Cancel this reservation?')"><button class="danger">Cancel</button></form></li>`).join('')}</ul>` : '<p class="muted">None yet.</p>'}
-${yearView(db, base, selectedRooms(q), focusedMonth(q))}
-<h2>Who's coming</h2>
-${coming.length ? `<ul class="list">${coming.map(r => `<li><b>${h(r.name)}</b>: ${h(roomLabel(r.room))}, ${h(r.check_in)} to ${h(r.check_out)}</li>`).join('')}</ul>` : '<p class="muted">No one booked yet.</p>'}
+${yearView(db, base, selectedRooms(q), focusedMonth(q), guest)}
 <p class="muted">Keep this page's link private — it is your key to make and cancel reservations.</p>`);
 }
 
@@ -391,13 +538,14 @@ ${emailReady ? '' : '<p class="msg err">Email isn\'t set up on the server yet, s
 ${emailReady && emails.length ? `<p>${post('/admin/email/test', 'Send a test email')}</p>` : ''}
 
 <h2>When we're home</h2>
-<form method="post" action="/admin/family" class="row">${dateFields('f-')}<div><button class="primary">Add</button></div></form>
-${family.length ? `<ul class="list">${family.map(f => `<li>${h(f.check_in)} to ${h(f.check_out)}${f.note ? ` (${h(f.note)})` : ''}
+<p class="muted">Guests can't book ${h(ROOMS[PRIMARY])} (or the whole house) on these days.</p>
+<form method="post" action="/admin/family" class="row">${dateFields('f-', { label: "when we're home", from: 'From', to: 'Through' })}<div><button class="primary">Add</button></div></form>
+${family.length ? `<ul class="list">${family.map(f => `<li>${h(rangeText(f))}${f.note ? ` (${h(f.note)})` : ''}
   ${post(`/admin/family/${f.id}/delete`, 'Remove', 'danger', 'Remove these dates?')}</li>`).join('')}</ul>` : '<p class="muted">No upcoming dates.</p>'}
 
 <h2>Close a room</h2>
-<p class="muted">Nobody can book a closed room on those nights. Guests see the reason, e.g. "Being renovated".</p>
-<form method="post" action="/admin/closures" class="row">${roomSelect('c-')}${dateFields('c-', { from: 'From', to: 'Until', note: 'Reason (optional)' })}
+<p class="muted">Nobody can book a closed room on those days. Guests just see it as unavailable; the reason is only for you.</p>
+<form method="post" action="/admin/closures" class="row">${roomSelect('c-')}${dateFields('c-', { label: 'close a room', from: 'From', to: 'Through', note: 'Reason (optional)' })}
   <div><button class="primary">Close</button></div></form>
 ${closures.length ? `<ul class="list">${closures.map(c => `<li>${closureLine(c)}
   ${post(`/admin/closures/${c.id}/delete`, 'Reopen', 'danger', 'Reopen this room for those dates?')}</li>`).join('')}</ul>` : '<p class="muted">Nothing closed.</p>'}
@@ -408,10 +556,10 @@ ${guests.some(g => g.token) ? `<form method="post" action="/admin/suggestions">
   <div class="row"><div><label for="s-guest">Guest</label><select id="s-guest" name="guest_id">
     ${guests.filter(g => g.token).map(g => `<option value="${g.id}">${h(g.name)}</option>`).join('')}</select></div>
   ${roomSelect('s-', 'Let them choose')}</div>
-  ${[1, 2, 3].map(i => `<div class="row">${dateFields(`s${i}-`, { from: i === 1 ? 'From' : `Or from`, to: 'To', note: null, required: i === 1 })}</div>`).join('')}
+  ${[1, 2, 3].map(i => `<div class="row">${dateFields(`s${i}-`, { label: `suggestion, range ${i}`, from: i === 1 ? 'From' : `Or from`, to: 'To', note: null, required: i === 1 })}</div>`).join('')}
   <p><button class="primary">Suggest</button></p></form>` : '<p class="muted">Add a guest first.</p>'}
 ${suggested.length ? `<ul class="list">${suggested.map(batch => `<li><b>${h(batch[0].name)}</b>: ${h(batch[0].room ? roomLabel(batch[0].room) : 'any room')},
-  ${batch.map(sg => `${h(sg.check_in)} to ${h(sg.check_out)}`).join(' or ')}
+  ${batch.map(sg => h(rangeText(sg))).join(' or ')}
   ${post(`/admin/suggestions/${h(batch[0].batch)}/delete`, 'Withdraw', 'danger', 'Withdraw these suggested dates?')}
   ${batch[0].token ? `<br>${linkBox(batch[0])}` : '<br><span class="muted">Their link is turned off.</span>'}</li>`).join('')}</ul>` : '<p class="muted">No open suggestions.</p>'}
 
@@ -427,10 +575,10 @@ ${suggested.length ? `<ul class="list">${suggested.map(batch => `<li><b>${h(batc
     : `<span class="muted">Link turned off.</span> ${post(`/admin/guests/${g.id}/new-link`, 'Give new link')}`}</li>`).join('')}</ul>
 
 <h2>Upcoming reservations</h2>
-${upcoming.length ? `<ul class="list">${upcoming.map(r => `<li><b>${h(r.name)}</b> — ${h(roomLabel(r.room))}, ${h(r.check_in)} to ${h(r.check_out)}${r.note ? ` <span class="muted">(${h(r.note)})</span>` : ''}
+${upcoming.length ? `<ul class="list">${upcoming.map(r => `<li><b>${h(r.name)}</b> — ${h(roomLabel(r.room))}, ${h(rangeText(r))}${r.note ? ` <span class="muted">(${h(r.note)})</span>` : ''}
   ${post(`/admin/reservations/${r.id}/delete`, 'Delete', 'danger', 'Delete this reservation?')}</li>`).join('')}</ul>` : '<p class="muted">None.</p>'}
 
-${yearView(db, '/admin', selectedRooms(q), focusedMonth(q))}`);
+${yearView(db, '/admin', selectedRooms(q), focusedMonth(q), 'admin')}`);
 }
 
 function loginPage(q) {
@@ -461,7 +609,7 @@ function createApp({ dbPath, adminPassword, loginDelayMs = 1000, sendMail = null
     const to = notifyEmails(db);
     if (!sendMail || !to.length) return;
     Promise.resolve().then(() => sendMail({ to: to.join(', '), subject, text }))
-      .catch(e => console.error('Email failed:', e.message));
+      .catch(e => console.error('Email failed:', explainEmailError(e)));
   };
   const sha = s => crypto.createHash('sha256').update(s).digest();
   const passwordHash = sha(adminPassword);
@@ -507,11 +655,12 @@ function createApp({ dbPath, adminPassword, loginDelayMs = 1000, sendMail = null
         if (req.method === 'GET' && sub === '') return send(200, guestPage(db, guest, q));
         if (req.method === 'POST' && sub === '/book') {
           const f = await readForm(req);
-          const room = f.get('room'), checkIn = f.get('check_in'), checkOut = f.get('check_out');
+          const room = f.get('room');
+          const { checkIn, checkOut, error } = parseRange(f.get('first_day'), f.get('last_day'));
           const note = (f.get('note') || '').slice(0, 200);
           const err = (isRoom(room) ? null : 'Please choose a room.')
-            || validStay(checkIn, checkOut)
-            || (checkIn < today() ? 'Arrival date is in the past.' : null)
+            || error
+            || (checkIn < today() ? 'The first day is in the past.' : null)
             || book(db, guest.id, room, checkIn, checkOut, note);
           if (err) return redirect(withMsg(base, 'err', err));
           const stay = stayText({ room, check_in: checkIn, check_out: checkOut });
@@ -519,7 +668,7 @@ function createApp({ dbPath, adminPassword, loginDelayMs = 1000, sendMail = null
             `${guest.name} booked ${stay}.${note ? `\n\nTheir note: ${note}` : ''}${adminLink(db)}`);
           db.prepare(`DELETE FROM suggestions WHERE guest_id = ?
             AND batch = (SELECT batch FROM suggestions WHERE id = ? AND guest_id = ?)`).run(guest.id, Number(f.get('suggestion_id')), guest.id);
-          return redirect(withMsg(base, 'ok', `Reserved ${roomLabel(room)}, ${checkIn} to ${checkOut}.`));
+          return redirect(withMsg(base, 'ok', `Reserved ${roomLabel(room)}, ${rangeText({ check_in: checkIn, check_out: checkOut })}.`));
         }
         if (req.method === 'POST' && (m = sub.match(/^\/cancel\/(\d+)$/))) {
           const cancelled = db.prepare('DELETE FROM reservations WHERE id = ? AND guest_id = ? RETURNING *').get(Number(m[1]), guest.id);
@@ -580,20 +729,22 @@ function createApp({ dbPath, adminPassword, loginDelayMs = 1000, sendMail = null
             await sendMail({ to: to.join(', '), subject: 'Test from the house reservation app',
               text: `Email notifications are working. You'll hear about new bookings and cancellations.${adminLink(db)}` });
           } catch (e) {
-            return redirect(withMsg('/admin', 'err', `Couldn't send: ${e.message}`));
+            return redirect(withMsg('/admin', 'err', `Couldn't send: ${explainEmailError(e)}`));
           }
           return redirect(withMsg('/admin', 'ok', `Test email sent to ${to.join(', ')}.`));
         }
         if (path === '/admin/family') {
-          const checkIn = f.get('check_in'), checkOut = f.get('check_out');
-          const err = validStay(checkIn, checkOut);
-          if (err) return redirect(withMsg('/admin', 'err', err));
+          const { checkIn, checkOut, error } = parseRange(f.get('first_day'), f.get('last_day'));
+          if (error) return redirect(withMsg('/admin', 'err', error));
           db.prepare('INSERT INTO family_stays (check_in, check_out, note) VALUES (?, ?, ?)').run(checkIn, checkOut, (f.get('note') || '').slice(0, 200));
-          return redirect(withMsg('/admin', 'ok', 'Dates added.'));
+          // Existing Primary or whole-house bookings are kept: the hosts decide whether to delete them.
+          const booked = overlaps(db, 'reservations', PRIMARY, checkIn, checkOut).length;
+          return redirect(withMsg('/admin', 'ok', `Dates added.${booked ? ` ${booked} guest reservation${booked > 1 ? 's' : ''} for ${ROOMS[PRIMARY]} or the whole house overlap${booked > 1 ? '' : 's'} those dates; delete ${booked > 1 ? 'them' : 'it'} below if needed.` : ''}`));
         }
         if (path === '/admin/closures') {
-          const room = f.get('room'), checkIn = f.get('check_in'), checkOut = f.get('check_out');
-          const err = (isRoom(room) ? null : 'Please choose a room.') || validStay(checkIn, checkOut);
+          const room = f.get('room');
+          const { checkIn, checkOut, error } = parseRange(f.get('first_day'), f.get('last_day'));
+          const err = (isRoom(room) ? null : 'Please choose a room.') || error;
           if (err) return redirect(withMsg('/admin', 'err', err));
           db.prepare('INSERT INTO closures (room, check_in, check_out, note) VALUES (?, ?, ?, ?)').run(room, checkIn, checkOut, (f.get('note') || '').trim().slice(0, 200));
           // Existing bookings are kept: the hosts decide whether to delete them.
@@ -603,17 +754,18 @@ function createApp({ dbPath, adminPassword, loginDelayMs = 1000, sendMail = null
         if (path === '/admin/suggestions') {
           const guest = db.prepare('SELECT * FROM guests WHERE id = ? AND token IS NOT NULL').get(Number(f.get('guest_id')));
           const room = f.get('room') || null;
-          const ins = f.getAll('check_in'), outs = f.getAll('check_out');
-          const ranges = ins.map((checkIn, i) => [checkIn, outs[i] || '']).filter(([a, b]) => a || b);
+          const lasts = f.getAll('last_day');
+          const ranges = f.getAll('first_day').map((first, i) => [first, lasts[i] || ''])
+            .filter(([a, b]) => a || b).map(([a, b]) => parseRange(a, b));
           const err = (guest ? null : 'Please choose a guest.')
             || (room === null || isRoom(room) ? null : 'Please choose a room.')
             || (ranges.length ? null : 'Please choose some dates.')
-            || ranges.map(([a, b]) => validStay(a, b) || (a < today() ? 'Those dates are in the past.' : null)).find(Boolean);
+            || ranges.map(r => r.error || (r.checkIn < today() ? 'Those dates are in the past.' : null)).find(Boolean);
           if (err) return redirect(withMsg('/admin', 'err', err));
           const batch = crypto.randomBytes(8).toString('hex');
           const insert = db.prepare('INSERT INTO suggestions (guest_id, batch, room, check_in, check_out) VALUES (?, ?, ?, ?, ?)');
           db.exec('BEGIN');
-          for (const [a, b] of ranges) insert.run(guest.id, batch, room, a, b);
+          for (const r of ranges) insert.run(guest.id, batch, room, r.checkIn, r.checkOut);
           db.exec('COMMIT');
           return redirect(withMsg('/admin', 'ok', `Dates suggested to ${guest.name}. Send them their link from the list below.`));
         }
